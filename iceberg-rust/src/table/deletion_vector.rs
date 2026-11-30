@@ -12,7 +12,15 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use futures::{stream::FuturesUnordered, StreamExt};
 use iceberg_rust_spec::{
-    spec::{deletion_vector::DeletionVector, manifest::ManifestEntry},
+    spec::{
+        deletion_vector::{
+            DeletionVector, DELETION_VECTOR_PROPERTY_CARDINALITY,
+            DELETION_VECTOR_PROPERTY_REFERENCED_DATA_FILE,
+        },
+        manifest::{Content, DataFile, FileFormat, ManifestEntry},
+        puffin::{FileMetadata, STANDARD_BLOB_TYPE_DELETION_VECTOR_V1},
+        values::Struct,
+    },
     util,
 };
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -23,6 +31,81 @@ use crate::{
 };
 
 use super::MAX_CONCURRENT_DELETE_FILE_READS;
+
+/// The manifest entries (data files with content `PositionDeletes`) that add the deletion vectors of the Puffin
+/// file at `puffin_location`: one per blob, which must be an uncompressed `deletion-vector-v1` blob with the
+/// properties `referenced-data-file` and `cardinality`.
+///
+/// Only the metadata of the Puffin file is needed, not its blobs: `metadata` is its parsed metadata and `puffin_size`
+/// the size of the whole file. `partition` is the partition of the entries: the deletion vector of a data file
+/// applies to the partition of the data file.
+///
+/// # Errors
+/// * The Puffin file has no blobs, or a blob is not a valid deletion vector (see above).
+pub fn deletion_vector_data_files(
+    puffin_location: &str,
+    puffin_size: u64,
+    metadata: &FileMetadata,
+    partition: &Struct,
+) -> Result<Vec<DataFile>, Error> {
+    if metadata.blobs.is_empty() {
+        return Err(Error::InvalidFormat(format!(
+            "the Puffin file {puffin_location} has no deletion vectors"
+        )));
+    }
+    metadata
+        .blobs
+        .iter()
+        .enumerate()
+        .map(|(index, blob)| {
+            let invalid = |reason: String| {
+                Error::InvalidFormat(format!("blob {index} of {puffin_location} {reason}"))
+            };
+            if blob.blob_type != STANDARD_BLOB_TYPE_DELETION_VECTOR_V1 {
+                return Err(invalid(format!(
+                    "has type {}, not {STANDARD_BLOB_TYPE_DELETION_VECTOR_V1}",
+                    blob.blob_type
+                )));
+            }
+            if blob.compression_codec.is_some() {
+                return Err(invalid(
+                    "is compressed, but deletion vectors are not".into(),
+                ));
+            }
+            let property = |name: &str| {
+                blob.properties
+                    .get(name)
+                    .ok_or_else(|| invalid(format!("has no {name} property")))
+            };
+            let referenced_data_file = property(DELETION_VECTOR_PROPERTY_REFERENCED_DATA_FILE)?;
+            let cardinality = property(DELETION_VECTOR_PROPERTY_CARDINALITY)?
+                .parse::<i64>()
+                .map_err(|e| {
+                    invalid(format!(
+                        "has an invalid {DELETION_VECTOR_PROPERTY_CARDINALITY} property: {e}"
+                    ))
+                })?;
+            Ok(DataFile::builder()
+                .with_content(Content::PositionDeletes)
+                .with_file_path(puffin_location.to_owned())
+                .with_file_format(FileFormat::Puffin)
+                .with_partition(partition.clone())
+                .with_record_count(cardinality)
+                .with_file_size_in_bytes(puffin_size as i64)
+                .with_column_sizes(None)
+                .with_value_counts(None)
+                .with_null_value_counts(None)
+                .with_nan_value_counts(None)
+                .with_distinct_counts(None)
+                .with_lower_bounds(None)
+                .with_upper_bounds(None)
+                .with_referenced_data_file(Some(referenced_data_file.clone()))
+                .with_content_offset(Some(blob.offset))
+                .with_content_size_in_bytes(Some(blob.length))
+                .build()?)
+        })
+        .collect()
+}
 
 /// Fetch every deletion vector referenced by `entries` and return them keyed
 /// by the absolute path of the data file each vector applies to.
@@ -149,7 +232,10 @@ mod tests {
     };
     use roaring::RoaringTreemap;
 
-    use super::{load_deletion_vectors, MAX_CONCURRENT_DELETE_FILE_READS};
+    use super::{
+        deletion_vector_data_files, load_deletion_vectors, MAX_CONCURRENT_DELETE_FILE_READS,
+    };
+    use iceberg_rust_spec::spec::puffin::BlobMetadata;
 
     #[derive(Debug, Default)]
     struct CountingStore {
@@ -294,6 +380,92 @@ mod tests {
         // Re-read the footer to get the authoritative (offset, length) tuples.
         let meta = FileMetadata::read_footer(&bytes).unwrap();
         meta.blobs.iter().map(|b| (b.offset, b.length)).collect()
+    }
+
+    fn dv_blob(properties: &[(&str, &str)]) -> BlobMetadata {
+        BlobMetadata {
+            blob_type: "deletion-vector-v1".to_string(),
+            fields: vec![],
+            snapshot_id: -1,
+            sequence_number: -1,
+            offset: 4,
+            length: 30,
+            compression_codec: None,
+            properties: properties
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    fn file_metadata(blobs: Vec<BlobMetadata>) -> FileMetadata {
+        FileMetadata {
+            blobs,
+            properties: Default::default(),
+        }
+    }
+
+    fn empty_partition() -> Struct {
+        Struct {
+            fields: Vec::new(),
+            lookup: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn data_files_of_deletion_vectors() {
+        let blobs = vec![
+            dv_blob(&[("referenced-data-file", "a"), ("cardinality", "2")]),
+            dv_blob(&[("referenced-data-file", "b"), ("cardinality", "5")]),
+        ];
+        let files = deletion_vector_data_files(
+            "s3://x/dv.puffin",
+            100,
+            &file_metadata(blobs),
+            &empty_partition(),
+        )
+        .unwrap();
+        assert_eq!(files.len(), 2);
+        let file = &files[1];
+        assert_eq!(file.file_format(), &FileFormat::Puffin);
+        assert_eq!(file.content(), &Content::PositionDeletes);
+        assert_eq!(file.file_path(), "s3://x/dv.puffin");
+        assert_eq!(file.referenced_data_file().as_deref(), Some("b"));
+        assert_eq!(*file.record_count(), 5);
+        assert_eq!(*file.file_size_in_bytes(), 100);
+        assert_eq!(file.content_offset(), &Some(4));
+        assert_eq!(file.content_size_in_bytes(), &Some(30));
+    }
+
+    #[test]
+    fn rejects_invalid_deletion_vector_blobs() {
+        let valid = [("referenced-data-file", "a"), ("cardinality", "2")];
+        let mut wrong_type = dv_blob(&valid);
+        wrong_type.blob_type = "apache-datasketches-theta-v1".to_string();
+        for (blobs, expected) in [
+            (vec![], "has no deletion vectors"),
+            (vec![wrong_type], "not deletion-vector-v1"),
+            (
+                vec![dv_blob(&[("cardinality", "2")])],
+                "no referenced-data-file property",
+            ),
+            (
+                vec![dv_blob(&[("referenced-data-file", "a")])],
+                "no cardinality property",
+            ),
+            (
+                vec![dv_blob(&[
+                    ("referenced-data-file", "a"),
+                    ("cardinality", "x"),
+                ])],
+                "invalid cardinality property",
+            ),
+        ] {
+            let error =
+                deletion_vector_data_files("p", 1, &file_metadata(blobs), &empty_partition())
+                    .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[tokio::test]

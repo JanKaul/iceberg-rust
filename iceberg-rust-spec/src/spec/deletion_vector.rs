@@ -45,6 +45,14 @@ const KEY_SIZE: usize = 4;
 /// little-endian `i32` in the bitmap data section.
 pub const DELETION_VECTOR_MAGIC: u32 = 1_681_511_377;
 
+/// Puffin blob property of a `deletion-vector-v1` blob: the location of the
+/// data file it applies to.
+pub const DELETION_VECTOR_PROPERTY_REFERENCED_DATA_FILE: &str = "referenced-data-file";
+
+/// Puffin blob property of a `deletion-vector-v1` blob: the number of deleted
+/// rows (set positions).
+pub const DELETION_VECTOR_PROPERTY_CARDINALITY: &str = "cardinality";
+
 /// In-memory representation of a parsed `deletion-vector-v1` blob.
 ///
 /// Wraps a [`RoaringTreemap`] of 64-bit absolute row positions that have been
