@@ -3,7 +3,9 @@ use reqwest::StatusCode;
 
 use crate::apis::{self, catalog_api_api::CreateNamespaceError, ResponseContent};
 
-pub(crate) fn commit_error<T>(error: apis::Error<T>, identifier: &str) -> Error {
+/// Convert an error of a table commit request: a conflict (409), which a caller can retry on the reloaded table, becomes
+/// [`Error::CommitConflict`]; anything else is converted as usual.
+pub fn commit_error<T>(error: apis::Error<T>, identifier: &str) -> Error {
     match error {
         apis::Error::ResponseError(ResponseContent {
             status: StatusCode::CONFLICT,
