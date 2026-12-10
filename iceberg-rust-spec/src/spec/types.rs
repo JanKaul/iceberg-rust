@@ -555,6 +555,39 @@ impl StructType {
         self.fields.iter()
     }
 
+    /// Returns an iterator over every field in this struct, walking into nested types
+    ///
+    /// # Returns
+    /// * An iterator yielding the id and type of each struct field, list element and
+    ///   map key/value, at any depth. Ids of the struct's own fields come first.
+    pub fn all_fields(&self) -> impl Iterator<Item = (i32, &Type)> {
+        fn walk<'a>(ty: &'a Type, out: &mut Vec<(i32, &'a Type)>) {
+            match ty {
+                Type::Primitive(_) => {}
+                Type::Struct(s) => walk_struct(s, out),
+                Type::List(l) => {
+                    out.push((l.element_id, &l.element));
+                    walk(&l.element, out);
+                }
+                Type::Map(m) => {
+                    out.push((m.key_id, &m.key));
+                    out.push((m.value_id, &m.value));
+                    walk(&m.key, out);
+                    walk(&m.value, out);
+                }
+            }
+        }
+        fn walk_struct<'a>(s: &'a StructType, out: &mut Vec<(i32, &'a Type)>) {
+            for f in s.iter() {
+                out.push((f.id, &f.field_type));
+                walk(&f.field_type, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk_struct(self, &mut out);
+        out.into_iter()
+    }
+
     /// Returns an iterator over all field IDs in this struct, sorted in ascending order
     ///
     /// # Returns
@@ -697,6 +730,36 @@ impl Type {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_fields_walks_nested_types() {
+        let list = Type::List(ListType {
+            element_id: 10,
+            element_required: true,
+            element: Box::new(Type::Struct(StructType::new(vec![StructField::new(
+                11,
+                "x",
+                true,
+                Type::Primitive(PrimitiveType::Int),
+                None,
+            )]))),
+        });
+        let map = Type::Map(MapType {
+            key_id: 20,
+            key: Box::new(Type::Primitive(PrimitiveType::String)),
+            value_id: 21,
+            value: Box::new(Type::Primitive(PrimitiveType::Long)),
+            value_required: true,
+        });
+        let st = StructType::new(vec![
+            StructField::new(1, "a", true, Type::Primitive(PrimitiveType::Int), None),
+            StructField::new(2, "l", true, list, None),
+            StructField::new(3, "m", true, map, None),
+        ]);
+        let mut ids: Vec<i32> = st.all_fields().map(|(id, _)| id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3, 10, 11, 20, 21]);
+    }
 
     fn check_type_serde(json: &str, expected_type: Type) {
         let desered_type: Type = serde_json::from_str(json).unwrap();
