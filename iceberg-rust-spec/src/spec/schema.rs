@@ -17,7 +17,7 @@
 
 use std::{fmt, ops::Deref, str};
 
-use super::types::{StructField, StructType, StructTypeBuilder};
+use super::types::{StructField, StructType, StructTypeBuilder, Type};
 use derive_getters::Getters;
 use serde::{Deserialize, Serialize};
 
@@ -105,6 +105,33 @@ impl Schema {
                     .collect(),
             ),
         }
+    }
+
+    /// Returns the highest field id used anywhere in the schema, including the ids of
+    /// nested list elements, map keys/values and struct fields.
+    ///
+    /// # Returns
+    /// * The highest field id, or 0 if the schema has no fields
+    pub fn highest_field_id(&self) -> i32 {
+        fn in_type(ty: &Type) -> i32 {
+            match ty {
+                Type::Primitive(_) => 0,
+                Type::Struct(s) => in_struct(s),
+                Type::List(l) => l.element_id.max(in_type(&l.element)),
+                Type::Map(m) => m
+                    .key_id
+                    .max(m.value_id)
+                    .max(in_type(&m.key))
+                    .max(in_type(&m.value)),
+            }
+        }
+        fn in_struct(s: &StructType) -> i32 {
+            s.iter()
+                .map(|f| f.id.max(in_type(&f.field_type)))
+                .max()
+                .unwrap_or(0)
+        }
+        in_struct(&self.fields)
     }
 }
 
