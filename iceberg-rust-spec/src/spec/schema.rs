@@ -106,6 +106,19 @@ impl Schema {
             ),
         }
     }
+
+    /// Returns the highest field id used anywhere in the schema, including the ids of
+    /// nested list elements, map keys/values and struct fields.
+    ///
+    /// # Returns
+    /// * The highest field id, or 0 if the schema has no fields
+    pub fn highest_field_id(&self) -> i32 {
+        self.fields
+            .all_fields()
+            .map(|(id, _)| id)
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 impl fmt::Display for Schema {

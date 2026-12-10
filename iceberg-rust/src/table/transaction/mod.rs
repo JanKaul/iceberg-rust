@@ -40,17 +40,17 @@ pub(crate) mod operation;
 pub(crate) mod overwrite;
 
 pub(crate) static ADD_SCHEMA_INDEX: usize = 0;
-pub(crate) static SET_DEFAULT_SPEC_INDEX: usize = 1;
-pub(crate) static APPEND_INDEX: usize = 2;
-pub(crate) static APPEND_SEQUENCE_GROUPS_INDEX: usize = 3;
-pub(crate) static REPLACE_INDEX: usize = 4;
-pub(crate) static OVERWRITE_INDEX: usize = 5;
-pub(crate) static UPDATE_PROPERTIES_INDEX: usize = 6;
-pub(crate) static SET_SNAPSHOT_REF_INDEX: usize = 7;
-pub(crate) static EXPIRE_SNAPSHOTS_INDEX: usize = 8;
-pub(crate) static REPLACE_SORT_ORDER_INDEX: usize = 9;
-
-pub(crate) static NUM_OPERATIONS: usize = 10;
+pub(crate) static SET_CURRENT_SCHEMA_INDEX: usize = 1;
+pub(crate) static SET_DEFAULT_SPEC_INDEX: usize = 2;
+pub(crate) static APPEND_INDEX: usize = 3;
+pub(crate) static APPEND_SEQUENCE_GROUPS_INDEX: usize = 4;
+pub(crate) static REPLACE_INDEX: usize = 5;
+pub(crate) static OVERWRITE_INDEX: usize = 6;
+pub(crate) static UPDATE_PROPERTIES_INDEX: usize = 7;
+pub(crate) static SET_SNAPSHOT_REF_INDEX: usize = 8;
+pub(crate) static EXPIRE_SNAPSHOTS_INDEX: usize = 9;
+pub(crate) static REPLACE_SORT_ORDER_INDEX: usize = 10;
+pub(crate) static NUM_OPERATIONS: usize = 11;
 
 /// A transaction that can perform multiple operations on a table atomically
 ///
@@ -89,8 +89,9 @@ impl<'table> TableTransaction<'table> {
     }
     /// Adds a new schema to the table
     ///
-    /// This operation adds a new schema version to the table. The schema ID will be
-    /// automatically assigned when the transaction is committed.
+    /// This operation adds a new schema version to the table under the schema id it carries,
+    /// which must not be in use yet. It does not change the current schema: follow it with
+    /// [`set_current_schema`](Self::set_current_schema).
     ///
     /// # Arguments
     /// * `schema` - The new schema to add to the table
@@ -99,6 +100,23 @@ impl<'table> TableTransaction<'table> {
     /// * `Self` - The transaction builder for method chaining
     pub fn add_schema(mut self, schema: Schema) -> Self {
         self.operations[ADD_SCHEMA_INDEX] = Some(Operation::AddSchema(schema));
+        self
+    }
+    /// Makes an existing schema the table's current schema
+    ///
+    /// Together with [`add_schema`](Self::add_schema) this evolves the schema: add the new
+    /// schema, then make it current in the same transaction. The schema is used as given, so it
+    /// must carry a schema id that is not used yet. Existing data files keep being read through
+    /// their field ids.
+    ///
+    /// # Arguments
+    /// * `schema_id` - The id of the schema to make current; it must exist in the table
+    ///   metadata or be added earlier in this transaction
+    ///
+    /// # Returns
+    /// * `Self` - The transaction builder for method chaining
+    pub fn set_current_schema(mut self, schema_id: i32) -> Self {
+        self.operations[SET_CURRENT_SCHEMA_INDEX] = Some(Operation::SetCurrentSchema(schema_id));
         self
     }
     /// Sets the default partition specification ID for the table
