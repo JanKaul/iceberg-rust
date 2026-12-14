@@ -25,6 +25,9 @@ pin-project-lite = "0.2.17"
 regex = { workspace = true }
 roaring = { workspace = true }
 serde_json = { workspace = true }
+serde = { workspace = true }
+bytes = { workspace = true }
+datafusion-datasource-parquet = "56.0"
 thiserror = { workspace = true }
 tokio = { version = "1.50", features = ["rt-multi-thread"] }
 tracing = { workspace = true }
@@ -34,7 +37,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 # The version should match the Arrow version used by duckdb
 arrow-ipc = "58"
-bytes = { workspace = true }
 duckdb = { version = "1.10503", features = ["bundled"] }
 iceberg-rest-catalog = { path = "../catalogs/iceberg-rest-catalog" }
 iceberg-rust = { path = "../iceberg-rust", version = "0.10.0", features = ["test-utils"] }

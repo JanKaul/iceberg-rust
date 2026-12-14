@@ -43,6 +43,7 @@ use std::{
 use tokio::sync::mpsc::{self};
 use tracing::{instrument, Instrument};
 
+use crate::field_id_schema::{FieldIdReaderFactory, NameMapping, NAME_MAPPING_PROPERTY};
 use crate::statistics::statistics_from_datafiles;
 use crate::{
     error::Error as DataFusionIcebergError,
@@ -52,6 +53,8 @@ use crate::{
 use datafusion::arrow::compute::SortOptions;
 use datafusion::common::{NullEquality, Statistics};
 use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::physical_plan::FileSource;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::parquet::arrow::RowNumber;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::empty::EmptyExec;
@@ -94,6 +97,7 @@ use datafusion::{
     scalar::ScalarValue,
     sql::parser::DFParserBuilder,
 };
+use datafusion_datasource_parquet::CachedParquetFileReaderFactory;
 use iceberg_rust::spec::{
     manifest::DataFile,
     partition::Transform,
@@ -493,6 +497,55 @@ fn fake_object_store_url(table_location_url: &str) -> ObjectStoreUrl {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `ParquetFormat`, but the columns of the files are resolved by field id. `ParquetFormat`
+/// replaces the source's reader factory, so the same plan is built here with ours around the
+/// cached one it would have installed.
+struct FieldIdParquetFormat<'a> {
+    table: &'a Table,
+}
+
+impl<'a> FieldIdParquetFormat<'a> {
+    fn new(table: &'a Table) -> Self {
+        Self { table }
+    }
+
+    async fn create_physical_plan(
+        &self,
+        state: &dyn Session,
+        conf: FileScanConfig,
+    ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+        let source = conf
+            .file_source()
+            .downcast_ref::<ParquetSource>()
+            .cloned()
+            .ok_or_else(|| DataFusionError::Internal("Expected ParquetSource".to_string()))?;
+        let logical = source.table_schema().file_schema().clone();
+        let name_mapping = self
+            .table
+            .metadata()
+            .properties
+            .get(NAME_MAPPING_PROPERTY)
+            .map(|json| NameMapping::parse(json))
+            .transpose()?;
+        let store = state
+            .runtime_env()
+            .object_store(conf.object_store_url.clone())?;
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let factory = Arc::new(FieldIdReaderFactory::new(
+            Arc::new(CachedParquetFileReaderFactory::new(store, cache)),
+            logical,
+            name_mapping,
+        ));
+        let source = source
+            .with_table_parquet_options(Default::default())
+            .with_parquet_file_reader_factory(factory);
+        let conf = FileScanConfigBuilder::from(conf)
+            .with_source(Arc::new(source))
+            .build();
+        Ok(DataSourceExec::from_data_source(conf))
+    }
+}
+
 #[instrument(name = "datafusion_iceberg::table_scan", level = "debug", skip(arrow_schema, session, filters), fields(
     table_identifier = %table.identifier(),
     snapshot_range = ?snapshot_range,
@@ -1080,7 +1133,7 @@ async fn table_scan(
                             .with_statistics(statistics.clone())
                             .build();
 
-                            let left = ParquetFormat::default()
+                            let left = FieldIdParquetFormat::new(table)
                                 .create_physical_plan(session, delete_file_scan_config)
                                 .await?;
 
@@ -1091,7 +1144,7 @@ async fn table_scan(
                                     .with_projection_indices(Some(equality_projection))?
                                     .build();
 
-                            let data_files_scan = ParquetFormat::default()
+                            let data_files_scan = FieldIdParquetFormat::new(table)
                                 .create_physical_plan(session, file_scan_config)
                                 .await?;
 
@@ -1168,7 +1221,7 @@ async fn table_scan(
                             .with_limit(limit)
                             .build();
 
-                    let data_files_scan = ParquetFormat::default()
+                    let data_files_scan = FieldIdParquetFormat::new(table)
                         .create_physical_plan(session, file_scan_config)
                         .await?;
 
@@ -1261,7 +1314,7 @@ async fn table_scan(
                 .with_limit(if dvs_present { None } else { limit })
                 .build();
 
-        let other_plan = ParquetFormat::default()
+        let other_plan = FieldIdParquetFormat::new(table)
             .create_physical_plan(session, file_scan_config)
             .instrument(tracing::debug_span!(
                 "datafusion_iceberg::create_physical_plan_scan_data_files"
@@ -1294,7 +1347,7 @@ async fn table_scan(
             .with_limit(if dvs_present { None } else { limit })
             .build();
 
-        let sorted_plan = ParquetFormat::default()
+        let sorted_plan = FieldIdParquetFormat::new(table)
             .create_physical_plan(session, file_scan_config)
             .instrument(tracing::debug_span!(
                 "datafusion_iceberg::create_physical_plan_scan_sorted_data_files"
