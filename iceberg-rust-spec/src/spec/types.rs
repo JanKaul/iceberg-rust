@@ -559,7 +559,8 @@ impl StructType {
     ///
     /// # Returns
     /// * An iterator yielding the id and type of each struct field, list element and
-    ///   map key/value, at any depth. Ids of the struct's own fields come first.
+    ///   map key/value, at any depth. Ids of the struct's own fields come first. The fields
+    ///   are collected eagerly, the iterator runs over an owned buffer.
     pub fn all_fields(&self) -> impl Iterator<Item = (i32, &Type)> {
         fn walk<'a>(ty: &'a Type, out: &mut Vec<(i32, &'a Type)>) {
             match ty {
@@ -586,6 +587,15 @@ impl StructType {
         let mut out = Vec::new();
         walk_struct(self, &mut out);
         out.into_iter()
+    }
+
+    /// Returns the highest field id used anywhere in this struct, including the ids of
+    /// nested list elements, map keys/values and struct fields.
+    ///
+    /// # Returns
+    /// * The highest field id, or 0 if the struct has no fields
+    pub fn highest_field_id(&self) -> i32 {
+        self.all_fields().map(|(id, _)| id).max().unwrap_or(0)
     }
 
     /// Returns an iterator over all field IDs in this struct, sorted in ascending order

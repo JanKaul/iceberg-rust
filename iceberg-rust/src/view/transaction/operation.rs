@@ -115,7 +115,7 @@ impl Operation {
                         .unwrap()
                         .schema_id()
                 };
-                let last_column_id = schema.all_fields().map(|(id, _)| id).max().unwrap_or(0);
+                let last_column_id = schema.highest_field_id();
 
                 let version = Version {
                     version_id,
