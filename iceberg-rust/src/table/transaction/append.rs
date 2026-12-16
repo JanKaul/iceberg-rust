@@ -342,16 +342,15 @@ pub(crate) fn append_summary(files: &[DataFile]) -> Option<HashMap<String, Strin
         return None;
     }
 
-    let (mut added_data_files, mut added_records, mut added_files_size) = (0usize, 0i64, 0i64);
+    // `added-files-size` is left to `update_snapshot_summary`, which counts delete files too.
+    let (mut added_data_files, mut added_records) = (0usize, 0i64);
 
     for file in files.iter().filter(|f| *f.content() == Content::Data) {
         added_data_files += 1;
         added_records += file.record_count();
-        added_files_size += file.file_size_in_bytes();
     }
 
     Some(HashMap::from([
-        ("added-files-size".into(), added_files_size.to_string()),
         ("added-records".into(), added_records.to_string()),
         ("added-data-files".into(), added_data_files.to_string()),
     ]))

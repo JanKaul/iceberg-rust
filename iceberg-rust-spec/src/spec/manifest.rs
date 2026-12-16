@@ -532,16 +532,15 @@ impl<'de> Deserialize<'de> for FileFormat {
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        if s == "AVRO" {
-            Ok(FileFormat::Avro)
-        } else if s == "ORC" {
-            Ok(FileFormat::Orc)
-        } else if s == "PARQUET" {
-            Ok(FileFormat::Parquet)
-        } else if s == "PUFFIN" {
-            Ok(FileFormat::Puffin)
-        } else {
-            Err(serde::de::Error::custom("Invalid data file format."))
+        // Writers differ in casing (e.g. ClickHouse writes "Parquet"), so match case-insensitively.
+        match s.to_uppercase().as_str() {
+            "AVRO" => Ok(FileFormat::Avro),
+            "ORC" => Ok(FileFormat::Orc),
+            "PARQUET" => Ok(FileFormat::Parquet),
+            "PUFFIN" => Ok(FileFormat::Puffin),
+            _ => Err(serde::de::Error::custom(format!(
+                "Invalid data file format: {s}."
+            ))),
         }
     }
 }
@@ -2069,6 +2068,17 @@ mod tests {
 
     use super::*;
     use apache_avro::{self, types::Value as AvroValue};
+
+    #[test]
+    fn test_file_format_case_insensitive() {
+        for s in ["PARQUET", "Parquet", "parquet"] {
+            let f: FileFormat = serde_json::from_str(&format!("\"{s}\"")).unwrap();
+            assert_eq!(f, FileFormat::Parquet);
+        }
+        let f: FileFormat = serde_json::from_str("\"avro\"").unwrap();
+        assert_eq!(f, FileFormat::Avro);
+        assert!(serde_json::from_str::<FileFormat>("\"csv\"").is_err());
+    }
 
     const LONG: Type = Type::Primitive(PrimitiveType::Long);
     const DOUBLE: Type = Type::Primitive(PrimitiveType::Double);

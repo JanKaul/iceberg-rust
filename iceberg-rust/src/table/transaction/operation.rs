@@ -46,6 +46,13 @@ use super::append::split_datafiles;
 /// The target number of datafiles per manifest is dynamic, but we don't want to go below this number.
 static MIN_DATAFILES_PER_MANIFEST: usize = 4;
 
+/// Spec snapshot summary keys for file sizes.
+const ADDED_FILES_SIZE: &str = "added-files-size";
+const REMOVED_FILES_SIZE: &str = "removed-files-size";
+const TOTAL_FILES_SIZE: &str = "total-files-size";
+/// Non-spec name for the total older versions wrote; only read as a fallback.
+const LEGACY_TOTAL_FILES_SIZE: &str = "total-file-size-bytes";
+
 #[derive(Debug, Clone)]
 /// Group of writes sharing a Data Sequence Number
 pub struct SequenceGroup {
@@ -1105,10 +1112,13 @@ fn prefetch_manifest_list(
 /// - `total-records`: Total record count across all data files
 /// - `total-data-files`: Total number of data files
 /// - `total-delete-files`: Total number of delete files
-/// - `total-file-size-bytes`: Total size of all files in bytes
+/// - `total-files-size`: Total size of all files in bytes
 /// - `added-records`: Records added in this operation
 /// - `added-data-files`: Data files added in this operation
-/// - `added-files-size-bytes`: Size of files added in this operation
+/// - `added-files-size`: Size of files added in this operation
+///
+/// The non-spec `total-file-size-bytes` written by older versions is read when
+/// `total-files-size` is absent.
 pub fn update_snapshot_summary<'files>(
     old_summary: Option<&Summary>,
     data_files: impl Iterator<Item = &'files DataFile>,
@@ -1127,7 +1137,11 @@ pub fn update_snapshot_summary<'files>(
     let old_total_records = parse_i64("total-records");
     let old_total_data_files = parse_i64("total-data-files");
     let old_total_delete_files = parse_i64("total-delete-files");
-    let old_total_file_size = parse_i64("total-file-size-bytes");
+    let old_total_file_size = if old_other.is_some_and(|m| m.contains_key(TOTAL_FILES_SIZE)) {
+        parse_i64(TOTAL_FILES_SIZE)
+    } else {
+        parse_i64(LEGACY_TOTAL_FILES_SIZE)
+    };
 
     // Compute deltas from new files - we need to iterate to count and sum
     let mut added_data_files = 0i64;
@@ -1166,16 +1180,10 @@ pub fn update_snapshot_summary<'files>(
         "total-delete-files".to_string(),
         total_delete_files.to_string(),
     );
-    result.insert(
-        "total-file-size-bytes".to_string(),
-        total_file_size.to_string(),
-    );
+    result.insert(TOTAL_FILES_SIZE.to_string(), total_file_size.to_string());
     result.insert("added-records".to_string(), added_records.to_string());
     result.insert("added-data-files".to_string(), added_data_files.to_string());
-    result.insert(
-        "added-files-size-bytes".to_string(),
-        added_files_size.to_string(),
-    );
+    result.insert(ADDED_FILES_SIZE.to_string(), added_files_size.to_string());
 
     result
 }
@@ -1184,6 +1192,12 @@ pub(crate) fn update_snapshot_summary_by_filtered_stats(
     summary: &mut HashMap<String, String>,
     stats: FilteredManifestStats,
 ) {
+    // Seed the spec key from the legacy one if a parent snapshot only has the latter.
+    if !summary.contains_key(TOTAL_FILES_SIZE) {
+        if let Some(legacy) = summary.get(LEGACY_TOTAL_FILES_SIZE).cloned() {
+            summary.insert(TOTAL_FILES_SIZE.to_string(), legacy);
+        }
+    }
     let mut subtract_from_summary = |key: &str, delta: i64, add: bool| {
         if delta == 0 {
             return;
@@ -1204,11 +1218,8 @@ pub(crate) fn update_snapshot_summary_by_filtered_stats(
     subtract_from_summary("deleted-data-files", stats.removed_data_files.into(), true);
     subtract_from_summary("deleted-records", stats.removed_records, true);
     subtract_from_summary("total-data-files", stats.removed_data_files.into(), false);
-    subtract_from_summary(
-        "total-file-size-bytes",
-        stats.removed_file_size_bytes,
-        false,
-    );
+    subtract_from_summary(TOTAL_FILES_SIZE, stats.removed_file_size_bytes, false);
+    subtract_from_summary(REMOVED_FILES_SIZE, stats.removed_file_size_bytes, true);
 }
 
 pub(crate) fn new_manifest_location(
@@ -1254,6 +1265,72 @@ pub fn compute_n_splits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_of(content: Content, size: i64) -> DataFile {
+        DataFile::builder()
+            .with_content(content)
+            .with_file_path("s3://bucket/f.parquet".to_string())
+            .with_file_format(iceberg_rust_spec::spec::manifest::FileFormat::Parquet)
+            .with_partition(iceberg_rust_spec::spec::values::Struct::from_iter(vec![]))
+            .with_record_count(1)
+            .with_file_size_in_bytes(size)
+            .with_column_sizes(None)
+            .with_value_counts(None)
+            .with_null_value_counts(None)
+            .with_nan_value_counts(None)
+            .with_distinct_counts(None)
+            .with_lower_bounds(None)
+            .with_upper_bounds(None)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_added_files_size_counts_delete_files_and_survives_append_summary() {
+        let data = file_of(Content::Data, 100);
+        let delete = file_of(Content::PositionDeletes, 10);
+        let mut summary =
+            update_snapshot_summary(None, std::iter::once(&data), std::iter::once(&delete));
+        // Merged the same way the append operation does it
+        summary.extend(append_summary(&[data.clone(), delete.clone()]).unwrap());
+        assert_eq!(summary[ADDED_FILES_SIZE], "110");
+        assert_eq!(summary[TOTAL_FILES_SIZE], "110");
+        assert_eq!(summary["added-data-files"], "1");
+
+        // The summary survives a serde roundtrip with the spec keys
+        let snapshot_summary = Summary {
+            operation: SnapshotOperation::Append,
+            other: summary,
+        };
+        let json = serde_json::to_string(&snapshot_summary).unwrap();
+        let parsed: Summary = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, snapshot_summary);
+        assert_eq!(parsed.other[TOTAL_FILES_SIZE], "110");
+    }
+
+    #[test]
+    fn test_summary_emits_spec_size_keys_and_reads_legacy() {
+        let old = Summary {
+            operation: SnapshotOperation::Append,
+            other: HashMap::from([(LEGACY_TOTAL_FILES_SIZE.to_string(), "100".to_string())]),
+        };
+        let summary = update_snapshot_summary(Some(&old), std::iter::empty(), std::iter::empty());
+        assert_eq!(summary[TOTAL_FILES_SIZE], "100");
+        assert!(!summary.contains_key(LEGACY_TOTAL_FILES_SIZE));
+        assert_eq!(summary[ADDED_FILES_SIZE], "0");
+    }
+
+    #[test]
+    fn test_filtered_stats_update_spec_size_key() {
+        let mut summary = HashMap::from([(LEGACY_TOTAL_FILES_SIZE.to_string(), "100".to_string())]);
+        let stats = FilteredManifestStats {
+            removed_file_size_bytes: 30,
+            ..Default::default()
+        };
+        update_snapshot_summary_by_filtered_stats(&mut summary, stats);
+        assert_eq!(summary[TOTAL_FILES_SIZE], "70");
+        assert_eq!(summary[REMOVED_FILES_SIZE], "30");
+    }
     use crate::table::manifest::ManifestReader;
     use futures::{executor::block_on, TryStreamExt};
     use iceberg_rust_spec::manifest::FileFormat;
