@@ -28,10 +28,6 @@ use iceberg_rust_spec::table_metadata::FormatVersion;
 use iceberg_rust_spec::util::strip_prefix;
 use itertools::Either;
 use object_store::{ObjectStore, ObjectStoreExt};
-
-// Spec snapshot summary key and the non-spec name older versions wrote.
-const TOTAL_FILES_SIZE: &str = "total-files-size";
-const LEGACY_TOTAL_FILES_SIZE: &str = "total-file-size-bytes";
 use smallvec::SmallVec;
 use tokio::task::JoinHandle;
 use tracing::{debug, instrument};
@@ -49,6 +45,13 @@ use super::append::split_datafiles;
 
 /// The target number of datafiles per manifest is dynamic, but we don't want to go below this number.
 static MIN_DATAFILES_PER_MANIFEST: usize = 4;
+
+/// Spec snapshot summary keys for file sizes.
+const ADDED_FILES_SIZE: &str = "added-files-size";
+const REMOVED_FILES_SIZE: &str = "removed-files-size";
+const TOTAL_FILES_SIZE: &str = "total-files-size";
+/// Non-spec name for the total older versions wrote; only read as a fallback.
+const LEGACY_TOTAL_FILES_SIZE: &str = "total-file-size-bytes";
 
 #[derive(Debug, Clone)]
 /// Group of writes sharing a Data Sequence Number
@@ -1097,8 +1100,8 @@ fn prefetch_manifest_list(
 /// - `added-data-files`: Data files added in this operation
 /// - `added-files-size`: Size of files added in this operation
 ///
-/// The legacy non-spec keys `total-file-size-bytes` and `added-files-size-bytes` are still
-/// written, and `total-file-size-bytes` is read when `total-files-size` is absent.
+/// The non-spec `total-file-size-bytes` written by older versions is read when
+/// `total-files-size` is absent.
 pub fn update_snapshot_summary<'files>(
     old_summary: Option<&Summary>,
     data_files: impl Iterator<Item = &'files DataFile>,
@@ -1161,17 +1164,9 @@ pub fn update_snapshot_summary<'files>(
         total_delete_files.to_string(),
     );
     result.insert(TOTAL_FILES_SIZE.to_string(), total_file_size.to_string());
-    result.insert(
-        LEGACY_TOTAL_FILES_SIZE.to_string(),
-        total_file_size.to_string(),
-    );
     result.insert("added-records".to_string(), added_records.to_string());
     result.insert("added-data-files".to_string(), added_data_files.to_string());
-    result.insert("added-files-size".to_string(), added_files_size.to_string());
-    result.insert(
-        "added-files-size-bytes".to_string(),
-        added_files_size.to_string(),
-    );
+    result.insert(ADDED_FILES_SIZE.to_string(), added_files_size.to_string());
 
     result
 }
@@ -1207,11 +1202,7 @@ pub(crate) fn update_snapshot_summary_by_filtered_stats(
     subtract_from_summary("deleted-records", stats.removed_records, true);
     subtract_from_summary("total-data-files", stats.removed_data_files.into(), false);
     subtract_from_summary(TOTAL_FILES_SIZE, stats.removed_file_size_bytes, false);
-    subtract_from_summary(
-        LEGACY_TOTAL_FILES_SIZE,
-        stats.removed_file_size_bytes,
-        false,
-    );
+    subtract_from_summary(REMOVED_FILES_SIZE, stats.removed_file_size_bytes, true);
 }
 
 pub(crate) fn new_manifest_location(
@@ -1266,8 +1257,8 @@ mod tests {
         };
         let summary = update_snapshot_summary(Some(&old), std::iter::empty(), std::iter::empty());
         assert_eq!(summary[TOTAL_FILES_SIZE], "100");
-        assert_eq!(summary[LEGACY_TOTAL_FILES_SIZE], "100");
-        assert_eq!(summary["added-files-size"], "0");
+        assert!(!summary.contains_key(LEGACY_TOTAL_FILES_SIZE));
+        assert_eq!(summary[ADDED_FILES_SIZE], "0");
     }
 
     #[test]
@@ -1279,7 +1270,7 @@ mod tests {
         };
         update_snapshot_summary_by_filtered_stats(&mut summary, stats);
         assert_eq!(summary[TOTAL_FILES_SIZE], "70");
-        assert_eq!(summary[LEGACY_TOTAL_FILES_SIZE], "70");
+        assert_eq!(summary[REMOVED_FILES_SIZE], "30");
     }
     use crate::table::manifest::ManifestReader;
     use futures::{executor::block_on, TryStreamExt};
