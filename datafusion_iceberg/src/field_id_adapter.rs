@@ -27,14 +27,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_adapter::{
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter, PhysicalExprAdapterFactory,
 };
-use iceberg_rust::spec::arrow::schema::PARQUET_FIELD_ID_META_KEY;
-
-fn field_id(field: &Field) -> Option<i32> {
-    field
-        .metadata()
-        .get(PARQUET_FIELD_ID_META_KEY)
-        .and_then(|id| id.parse().ok())
-}
+use iceberg_rust::spec::arrow::schema::parquet_field_id as field_id;
 
 /// Where a table column is in the file: under which name, or nowhere.
 fn resolve<'a>(

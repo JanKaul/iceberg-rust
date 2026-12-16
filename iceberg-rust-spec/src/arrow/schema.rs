@@ -222,6 +222,14 @@ impl TryFrom<&DataType> for Type {
     }
 }
 
+/// The Iceberg field id a field carries in its `PARQUET:field_id` metadata, if it has a valid one.
+pub fn parquet_field_id(field: &Field) -> Option<i32> {
+    field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)
+        .and_then(|id| id.parse().ok())
+}
+
 fn get_field_id(field: &Field) -> Result<i32, Error> {
     field
         .metadata()
@@ -303,11 +311,7 @@ pub fn new_fields_with_ids(fields: &Fields, index: &mut i32) -> Fields {
 }
 
 fn resolve_field_id(field: &Field, index: &mut i32) -> i32 {
-    if let Some(existing) = field
-        .metadata()
-        .get(PARQUET_FIELD_ID_META_KEY)
-        .and_then(|s| s.parse::<i32>().ok())
-    {
+    if let Some(existing) = parquet_field_id(field) {
         if existing > *index {
             *index = existing;
         }
