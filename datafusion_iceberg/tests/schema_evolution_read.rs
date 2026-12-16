@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Int64Array, StringArray};
+use datafusion::arrow::array::{Int32Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::assert_batches_eq;
@@ -91,6 +91,20 @@ fn batch(value: &str, rows: &[(i64, &str)]) -> RecordBatch {
 }
 
 async fn new_table(sorted: bool) -> Table {
+    new_table_with(
+        sorted,
+        schema(
+            0,
+            vec![
+                field(1, "id", PrimitiveType::Long),
+                field(2, "value", PrimitiveType::String),
+            ],
+        ),
+    )
+    .await
+}
+
+async fn new_table_with(sorted: bool, initial: Schema) -> Table {
     let catalog: Arc<dyn Catalog> = Arc::new(
         SqlCatalog::new("sqlite://", "warehouse", ObjectStoreBuilder::memory())
             .await
@@ -100,13 +114,7 @@ async fn new_table(sorted: bool) -> Table {
     builder
         .with_name("t")
         .with_location("/test/t")
-        .with_schema(schema(
-            0,
-            vec![
-                field(1, "id", PrimitiveType::Long),
-                field(2, "value", PrimitiveType::String),
-            ],
-        ));
+        .with_schema(initial);
     if sorted {
         builder.with_sort_order(
             SortOrderBuilder::default()
@@ -444,4 +452,126 @@ async fn equality_deletes_after_a_rename() {
     // With a filter and a limit on top
     let batches = scan(&table, "SELECT id FROM t WHERE val = 'c' LIMIT 1").await;
     assert_batches_eq!(["+----+", "| id |", "+----+", "| 3  |", "+----+"], &batches);
+}
+
+fn with_id(f: Field, id: i32) -> Field {
+    f.with_metadata([("PARQUET:field_id".to_string(), id.to_string())])
+}
+
+#[tokio::test]
+async fn swapped_names_are_resolved_by_id() {
+    let mut table = new_table_with(
+        false,
+        schema(
+            0,
+            vec![
+                field(1, "id", PrimitiveType::Long),
+                field(2, "a", PrimitiveType::String),
+                field(3, "b", PrimitiveType::String),
+            ],
+        ),
+    )
+    .await;
+    let arrow = Arc::new(ArrowSchema::new(vec![
+        with_id(Field::new("id", DataType::Int64, true), 1),
+        with_id(Field::new("a", DataType::Utf8, true), 2),
+        with_id(Field::new("b", DataType::Utf8, true), 3),
+    ]));
+    let b = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec!["a1", "a2"])),
+            Arc::new(StringArray::from(vec!["b1", "b2"])),
+        ],
+    )
+    .unwrap();
+    append(&mut table, false, b).await;
+
+    // RENAME a -> b and b -> a in one change: every name the file has now belongs to the
+    // other column.
+    evolve(
+        &mut table,
+        schema(
+            1,
+            vec![
+                field(1, "id", PrimitiveType::Long),
+                field(2, "b", PrimitiveType::String),
+                field(3, "a", PrimitiveType::String),
+            ],
+        ),
+    )
+    .await;
+
+    let batches = scan(&table, "SELECT id, a, b FROM t ORDER BY id").await;
+    assert_batches_eq!(
+        [
+            "+----+----+----+",
+            "| id | a  | b  |",
+            "+----+----+----+",
+            "| 1  | b1 | a1 |",
+            "| 2  | b2 | a2 |",
+            "+----+----+----+",
+        ],
+        &batches
+    );
+
+    // One column projected, the other filtered on
+    let batches = scan(&table, "SELECT a FROM t WHERE b = 'a2'").await;
+    assert_batches_eq!(["+----+", "| a  |", "+----+", "| b2 |", "+----+"], &batches);
+}
+
+#[tokio::test]
+async fn a_promoted_and_renamed_column_is_cast() {
+    let mut table = new_table_with(
+        false,
+        schema(
+            0,
+            vec![
+                field(1, "id", PrimitiveType::Long),
+                field(2, "n", PrimitiveType::Int),
+            ],
+        ),
+    )
+    .await;
+    let arrow = Arc::new(ArrowSchema::new(vec![
+        with_id(Field::new("id", DataType::Int64, true), 1),
+        with_id(Field::new("n", DataType::Int32, true), 2),
+    ]));
+    let b = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
+        ],
+    )
+    .unwrap();
+    append(&mut table, false, b).await;
+
+    // Promote int -> long and rename n -> m (same field id 2)
+    evolve(
+        &mut table,
+        schema(
+            1,
+            vec![
+                field(1, "id", PrimitiveType::Long),
+                field(2, "m", PrimitiveType::Long),
+            ],
+        ),
+    )
+    .await;
+
+    let batches = scan(&table, "SELECT id, m FROM t WHERE m >= 20 ORDER BY id").await;
+    assert_eq!(batches[0].schema().field(1).data_type(), &DataType::Int64);
+    assert_batches_eq!(
+        [
+            "+----+----+",
+            "| id | m  |",
+            "+----+----+",
+            "| 2  | 20 |",
+            "| 3  | 30 |",
+            "+----+----+",
+        ],
+        &batches
+    );
 }

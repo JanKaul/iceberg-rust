@@ -12,6 +12,9 @@
 //!
 //! Only top-level columns are resolved by id: the columns inside a struct are still matched by
 //! name, as DataFusion does.
+//!
+//! The table's name mapping (`schema.name-mapping.default`) is not applied to files without
+//! field ids.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -53,9 +56,15 @@ fn resolve<'a>(
     }
 }
 
+/// The adapter factory for scans of Iceberg data and delete files, to pass to
+/// `FileScanConfigBuilder::with_expr_adapter`.
+pub(crate) fn field_id_expr_adapter() -> Option<Arc<dyn PhysicalExprAdapterFactory>> {
+    Some(Arc::new(FieldIdPhysicalExprAdapterFactory))
+}
+
 /// Creates adapters that resolve file columns by field id.
 #[derive(Debug)]
-pub(crate) struct FieldIdPhysicalExprAdapterFactory;
+struct FieldIdPhysicalExprAdapterFactory;
 
 impl PhysicalExprAdapterFactory for FieldIdPhysicalExprAdapterFactory {
     fn create(
@@ -143,5 +152,47 @@ impl PhysicalExprAdapter for FieldIdPhysicalExprAdapter {
             })?
             .data;
         self.inner.rewrite(expr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::DataType;
+
+    fn col(name: &str, id: Option<i32>) -> Field {
+        let f = Field::new(name, DataType::Int64, true);
+        match id {
+            Some(id) => f.with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]),
+            None => f,
+        }
+    }
+
+    fn rewrite(logical: Schema, physical: Schema, name: &str, index: usize) -> String {
+        FieldIdPhysicalExprAdapterFactory
+            .create(Arc::new(logical), Arc::new(physical))
+            .unwrap()
+            .rewrite(Arc::new(Column::new(name, index)))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn a_table_schema_without_ids_matches_by_name() {
+        let logical = Schema::new(vec![col("id", None), col("value", None)]);
+        let physical = Schema::new(vec![col("id", Some(1)), col("value", Some(2))]);
+        // The default adapter may add a no-op cast for the differing field metadata.
+        assert!(rewrite(logical, physical, "value", 1).contains("value@1"));
+    }
+
+    #[test]
+    fn a_renamed_column_resolves_by_id_and_a_reused_name_does_not() {
+        let physical = Schema::new(vec![col("id", Some(1)), col("value", Some(2))]);
+        // RENAME value -> val
+        let logical = Schema::new(vec![col("id", Some(1)), col("val", Some(2))]);
+        assert_eq!(rewrite(logical, physical.clone(), "val", 1), "value@1");
+        // DROP value, ADD another `value` with a new id
+        let logical = Schema::new(vec![col("id", Some(1)), col("value", Some(5))]);
+        assert_eq!(rewrite(logical, physical, "value", 1), "NULL");
     }
 }
