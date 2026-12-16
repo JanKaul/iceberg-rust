@@ -154,6 +154,7 @@ impl PhysicalExprAdapter for FieldIdPhysicalExprAdapter {
 mod tests {
     use super::*;
     use datafusion::arrow::datatypes::DataType;
+    use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
     fn col(name: &str, id: Option<i32>) -> Field {
         let f = Field::new(name, DataType::Int64, true);
