@@ -445,3 +445,35 @@ async fn equality_deletes_after_a_rename() {
     let batches = scan(&table, "SELECT id FROM t WHERE val = 'c' LIMIT 1").await;
     assert_batches_eq!(["+----+", "| id |", "+----+", "| 3  |", "+----+"], &batches);
 }
+
+/// The old files' `value` (id 2) is renamed to `val`, and a new column takes the name `value`.
+#[tokio::test]
+async fn a_renamed_column_and_a_new_one_under_its_old_name() {
+    let mut table = new_table(false).await;
+    append(&mut table, false, batch("value", &[(1, "a"), (2, "b")])).await;
+    evolve(
+        &mut table,
+        schema(
+            1,
+            vec![
+                field(1, "id", PrimitiveType::Long),
+                field(5, "value", PrimitiveType::Long),
+                field(2, "val", PrimitiveType::String),
+            ],
+        ),
+    )
+    .await;
+
+    let batches = scan(&table, "SELECT id, val, value FROM t ORDER BY id").await;
+    assert_batches_eq!(
+        [
+            "+----+-----+-------+",
+            "| id | val | value |",
+            "+----+-----+-------+",
+            "| 1  | a   |       |",
+            "| 2  | b   |       |",
+            "+----+-----+-------+",
+        ],
+        &batches
+    );
+}
