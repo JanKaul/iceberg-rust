@@ -29,20 +29,19 @@ use datafusion::physical_expr_adapter::{
 };
 use iceberg_rust::spec::arrow::schema::parquet_field_id as field_id;
 
-/// Where a table column is in the file: under which name, or nowhere.
+/// The file column (its position and field) of a table column, if the file has one.
 fn resolve<'a>(
     table_field: &Field,
     file: &'a Schema,
-    file_ids: &HashMap<i32, &'a Field>,
-) -> Option<&'a Field> {
+    file_ids: &HashMap<i32, (usize, &'a Field)>,
+) -> Option<(usize, &'a Field)> {
     match field_id(table_field) {
         Some(id) => file_ids.get(&id).copied().or_else(|| {
             // A file column without an id (a file not written for Iceberg) is matched by name.
-            file.field_with_name(table_field.name())
-                .ok()
-                .filter(|f| field_id(f).is_none())
+            file.column_with_name(table_field.name())
+                .filter(|(_, f)| field_id(f).is_none())
         }),
-        None => file.field_with_name(table_field.name()).ok(),
+        None => file.column_with_name(table_field.name()),
     }
 }
 
@@ -56,20 +55,24 @@ impl PhysicalExprAdapterFactory for FieldIdPhysicalExprAdapterFactory {
         logical_file_schema: SchemaRef,
         physical_file_schema: SchemaRef,
     ) -> Result<Arc<dyn PhysicalExprAdapter>> {
-        let file_ids: HashMap<i32, &Field> = physical_file_schema
+        let file_ids: HashMap<i32, (usize, &Field)> = physical_file_schema
             .fields()
             .iter()
-            .filter_map(|f| field_id(f).map(|id| (id, f.as_ref())))
+            .enumerate()
+            .filter_map(|(idx, f)| field_id(f).map(|id| (id, (idx, f.as_ref()))))
             .collect();
 
         // The table columns the file has, named as the file names them, and the ones it lacks.
         let mut known = Vec::new();
-        let mut file_names = HashMap::new();
+        let mut file_columns = HashMap::new();
         let mut missing = HashMap::new();
         for field in logical_file_schema.fields() {
             match resolve(field, &physical_file_schema, &file_ids) {
-                Some(file_field) => {
-                    file_names.insert(field.name().clone(), file_field.name().clone());
+                Some((file_index, file_field)) => {
+                    file_columns.insert(
+                        field.name().clone(),
+                        Column::new(file_field.name(), file_index),
+                    );
                     known.push(Arc::new(
                         field.as_ref().clone().with_name(file_field.name()),
                     ));
@@ -89,7 +92,7 @@ impl PhysicalExprAdapterFactory for FieldIdPhysicalExprAdapterFactory {
         )?;
         Ok(Arc::new(FieldIdPhysicalExprAdapter {
             inner,
-            file_names,
+            file_columns,
             missing,
         }))
     }
@@ -98,8 +101,8 @@ impl PhysicalExprAdapterFactory for FieldIdPhysicalExprAdapterFactory {
 #[derive(Debug)]
 struct FieldIdPhysicalExprAdapter {
     inner: Arc<dyn PhysicalExprAdapter>,
-    // Table column name to the name of its file column.
-    file_names: HashMap<String, String>,
+    // Table column name to its column in the file.
+    file_columns: HashMap<String, Column>,
     // The table columns the file has no column for.
     missing: HashMap<String, Arc<Field>>,
 }
@@ -111,13 +114,12 @@ impl PhysicalExprAdapter for FieldIdPhysicalExprAdapter {
                 let Some(column) = node.downcast_ref::<Column>() else {
                     return Ok(Transformed::no(node));
                 };
-                if let Some(file_name) = self.file_names.get(column.name()) {
-                    if file_name == column.name() {
-                        return Ok(Transformed::no(node));
-                    }
-                    return Ok(Transformed::yes(
-                        Arc::new(Column::new(file_name, column.index())) as _,
-                    ));
+                if let Some(file_column) = self.file_columns.get(column.name()) {
+                    return Ok(if file_column == column {
+                        Transformed::no(node)
+                    } else {
+                        Transformed::yes(Arc::new(file_column.clone()) as _)
+                    });
                 }
                 match self.missing.get(column.name()) {
                     Some(field) if !field.is_nullable() => {
