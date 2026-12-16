@@ -43,7 +43,7 @@ use std::{
 use tokio::sync::mpsc::{self};
 use tracing::{instrument, Instrument};
 
-use crate::field_id_adapter::FieldIdPhysicalExprAdapterFactory;
+use crate::field_id_adapter::field_id_expr_adapter;
 use crate::statistics::statistics_from_datafiles;
 use crate::{
     error::Error as DataFusionIcebergError,
@@ -1079,7 +1079,7 @@ async fn table_scan(
                             )
                             .with_file_group(FileGroup::new(vec![delete_file]))
                             .with_statistics(statistics.clone())
-                            .with_expr_adapter(Some(Arc::new(FieldIdPhysicalExprAdapterFactory)))
+                            .with_expr_adapter(field_id_expr_adapter())
                             .build();
 
                             let left = ParquetFormat::default()
@@ -1091,9 +1091,7 @@ async fn table_scan(
                                     .with_file_group(FileGroup::new(data_files))
                                     .with_statistics(statistics)
                                     .with_projection_indices(Some(equality_projection))?
-                                    .with_expr_adapter(Some(Arc::new(
-                                        FieldIdPhysicalExprAdapterFactory,
-                                    )))
+                                    .with_expr_adapter(field_id_expr_adapter())
                                     .build();
 
                             let data_files_scan = ParquetFormat::default()
@@ -1171,7 +1169,7 @@ async fn table_scan(
                             .with_statistics(statistics)
                             .with_projection_indices(Some(equality_projection))?
                             .with_limit(limit)
-                            .with_expr_adapter(Some(Arc::new(FieldIdPhysicalExprAdapterFactory)))
+                            .with_expr_adapter(field_id_expr_adapter())
                             .build();
 
                     let data_files_scan = ParquetFormat::default()
@@ -1265,7 +1263,7 @@ async fn table_scan(
                 .with_statistics(statistics.clone())
                 .with_projection_indices(Some(internal_projection.clone()))?
                 .with_limit(if dvs_present { None } else { limit })
-                .with_expr_adapter(Some(Arc::new(FieldIdPhysicalExprAdapterFactory)))
+                .with_expr_adapter(field_id_expr_adapter())
                 .build();
 
         let other_plan = ParquetFormat::default()
@@ -1299,7 +1297,7 @@ async fn table_scan(
             .with_output_ordering(vec![ordering.clone()])
             .with_projection_indices(Some(internal_projection.clone()))?
             .with_limit(if dvs_present { None } else { limit })
-            .with_expr_adapter(Some(Arc::new(FieldIdPhysicalExprAdapterFactory)))
+            .with_expr_adapter(field_id_expr_adapter())
             .build();
 
         let sorted_plan = ParquetFormat::default()
@@ -2021,7 +2019,8 @@ mod tests {
     /// row-number virtual column and predicate pushdown — feeding
     /// `IcebergDvExec`. Proves that (a) the Parquet reader materializes true
     /// absolute row numbers even after pushdown drops rows, and (b) the DV
-    /// filter deletes by those true positions and strips the internal columns.
+    /// filter deletes by those true positions and strips the internal columns,
+    /// also when the file names the column differently from the table.
     #[tokio::test]
     async fn row_number_virtual_column_drives_dv_filter_with_pushdown() {
         use datafusion::arrow::array::{Int64Array, RecordBatch};
@@ -2042,153 +2041,163 @@ mod tests {
         use roaring::RoaringTreemap;
         use std::collections::HashMap;
 
-        use super::{dv_exec, DATA_FILE_PATH_COLUMN, ROW_NUMBER_COLUMN};
-
-        // A single data file with 8 rows; row numbers are 0..8.
-        let file_schema = Arc::new(ArrowSchema::new(vec![Field::new(
-            "v",
-            DataType::Int64,
-            false,
-        )]));
-        let batch = RecordBatch::try_new(
-            file_schema.clone(),
-            vec![Arc::new(Int64Array::from(vec![
-                0i64, 10, 20, 30, 40, 50, 60, 70,
-            ]))],
-        )
-        .unwrap();
-        // Two row groups of 4 rows each so a predicate can prune the first one
-        // by statistics, forcing the surviving rows to carry non-zero-based row
-        // numbers.
-        let mut buf: Vec<u8> = Vec::new();
-        {
-            let props = WriterProperties::builder()
-                .set_max_row_group_row_count(Some(4))
-                .build();
-            let mut writer =
-                ArrowWriter::try_new(&mut buf, file_schema.clone(), Some(props)).unwrap();
-            writer.write(&batch).unwrap();
-            writer.close().unwrap();
-        }
-        let size = buf.len() as u64;
-        let data_path = "data/f1.parquet";
-
-        let store = Arc::new(InMemory::new());
-        store
-            .put(&ObjPath::from(data_path), PutPayload::from(buf))
-            .await
-            .unwrap();
-
-        let object_store_url = fake_object_store_url("memory:///dv_row_number");
-        let ctx = SessionContext::new();
-        ctx.runtime_env()
-            .register_object_store(object_store_url.as_ref(), store);
-
-        // Builds a fresh scan plan configured exactly as the DV path does:
-        // file cols + `__data_file_path` partition col + row-number virtual col
-        // (index 2), with `v >= 40` pushed into the reader so the first row
-        // group (values 0..30) is pruned by statistics and only positions 4..8
-        // survive — carrying their true row numbers.
-        let build_scan = || async {
-            let table_schema = TableSchema::builder(file_schema.clone())
-                .with_table_partition_cols(vec![Arc::new(Field::new(
-                    DATA_FILE_PATH_COLUMN,
-                    DataType::Utf8,
-                    false,
-                ))])
-                .with_virtual_columns(vec![Arc::new(
-                    Field::new(ROW_NUMBER_COLUMN, DataType::Int64, false)
-                        .with_extension_type(RowNumber),
-                )])
-                .build();
-            let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-                Arc::new(Column::new("v", 0)),
-                Operator::GtEq,
-                Arc::new(Literal::new(ScalarValue::Int64(Some(40)))),
-            ));
-            let source = ParquetSource::new(table_schema)
-                .with_predicate(predicate)
-                .with_pushdown_filters(true);
-            let mut file = PartitionedFile::new(data_path.to_string(), size);
-            file.partition_values = vec![ScalarValue::Utf8(Some(data_path.to_string()))];
-            let file_scan_config =
-                FileScanConfigBuilder::new(object_store_url.clone(), Arc::new(source))
-                    .with_file_group(FileGroup::new(vec![file]))
-                    .with_projection_indices(Some(vec![0usize, 1, 2]))
-                    .unwrap()
-                    .build();
-            ParquetFormat::default()
-                .create_physical_plan(&ctx.state(), file_scan_config)
-                .await
-                .unwrap()
+        use super::{
+            dv_exec, field_id_expr_adapter, DATA_FILE_PATH_COLUMN, PARQUET_FIELD_ID_META_KEY,
+            ROW_NUMBER_COLUMN,
         };
 
-        // (a) The raw scan emits the surviving rows with their TRUE row numbers.
-        let task_ctx = ctx.task_ctx();
-        let raw = collect(build_scan().await, task_ctx.clone()).await.unwrap();
-        let row_number_idx = raw[0].schema().index_of(ROW_NUMBER_COLUMN).unwrap();
-        let v: Vec<i64> = raw
-            .iter()
-            .flat_map(|b| {
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .iter()
-                    .map(|x| x.unwrap())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let positions: Vec<i64> = raw
-            .iter()
-            .flat_map(|b| {
-                b.column(row_number_idx)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .iter()
-                    .map(|x| x.unwrap())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(v, vec![40, 50, 60, 70]);
-        assert_eq!(
-            positions,
-            vec![4, 5, 6, 7],
-            "row numbers must be the true file positions after the first row group is pruned"
-        );
-
-        // (b) The DV deletes absolute position 5 (value 50). The internal
-        // columns are stripped, leaving just `v`.
-        let mut dvs = HashMap::new();
-        let mut tm = RoaringTreemap::new();
-        tm.insert(5);
-        dvs.insert(util::strip_prefix(data_path), DeletionVector::from(tm));
-        let dv_plan = Arc::new(
-            dv_exec::IcebergDvExec::try_new(
-                build_scan().await,
-                Arc::new(dvs),
-                DATA_FILE_PATH_COLUMN,
-                ROW_NUMBER_COLUMN,
-                /* strip_path_col */ true,
+        // The file's column has the table's name, then an older name with the same field id: the
+        // field-id adapter (as `table_scan` installs it) must resolve it in both cases.
+        for file_column in ["v", "v_old"] {
+            // A single data file with 8 rows; row numbers are 0..8.
+            let id_field = |name: &str| {
+                Field::new(name, DataType::Int64, false)
+                    .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())])
+            };
+            let file_schema = Arc::new(ArrowSchema::new(vec![id_field(file_column)]));
+            // The table names field id 1 `v`, whatever the file calls it.
+            let table_file_schema = Arc::new(ArrowSchema::new(vec![id_field("v")]));
+            let batch = RecordBatch::try_new(
+                file_schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![
+                    0i64, 10, 20, 30, 40, 50, 60, 70,
+                ]))],
             )
-            .unwrap(),
-        );
-        let filtered = collect(dv_plan, task_ctx).await.unwrap();
-        assert_eq!(filtered[0].num_columns(), 1, "internal columns stripped");
-        let kept: Vec<i64> = filtered
-            .iter()
-            .flat_map(|b| {
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
+            .unwrap();
+            // Two row groups of 4 rows each so a predicate can prune the first one
+            // by statistics, forcing the surviving rows to carry non-zero-based row
+            // numbers.
+            let mut buf: Vec<u8> = Vec::new();
+            {
+                let props = WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(4))
+                    .build();
+                let mut writer =
+                    ArrowWriter::try_new(&mut buf, file_schema.clone(), Some(props)).unwrap();
+                writer.write(&batch).unwrap();
+                writer.close().unwrap();
+            }
+            let size = buf.len() as u64;
+            let data_path = &format!("data/{file_column}.parquet");
+
+            let store = Arc::new(InMemory::new());
+            store
+                .put(&ObjPath::from(data_path.as_str()), PutPayload::from(buf))
+                .await
+                .unwrap();
+
+            let object_store_url = fake_object_store_url("memory:///dv_row_number");
+            let ctx = SessionContext::new();
+            ctx.runtime_env()
+                .register_object_store(object_store_url.as_ref(), store);
+
+            // Builds a fresh scan plan configured exactly as the DV path does:
+            // file cols + `__data_file_path` partition col + row-number virtual col
+            // (index 2), with `v >= 40` pushed into the reader so the first row
+            // group (values 0..30) is pruned by statistics and only positions 4..8
+            // survive — carrying their true row numbers.
+            let build_scan = || async {
+                let table_schema = TableSchema::builder(table_file_schema.clone())
+                    .with_table_partition_cols(vec![Arc::new(Field::new(
+                        DATA_FILE_PATH_COLUMN,
+                        DataType::Utf8,
+                        false,
+                    ))])
+                    .with_virtual_columns(vec![Arc::new(
+                        Field::new(ROW_NUMBER_COLUMN, DataType::Int64, false)
+                            .with_extension_type(RowNumber),
+                    )])
+                    .build();
+                let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("v", 0)),
+                    Operator::GtEq,
+                    Arc::new(Literal::new(ScalarValue::Int64(Some(40)))),
+                ));
+                let source = ParquetSource::new(table_schema)
+                    .with_predicate(predicate)
+                    .with_pushdown_filters(true);
+                let mut file = PartitionedFile::new(data_path.to_string(), size);
+                file.partition_values = vec![ScalarValue::Utf8(Some(data_path.to_string()))];
+                let file_scan_config =
+                    FileScanConfigBuilder::new(object_store_url.clone(), Arc::new(source))
+                        .with_file_group(FileGroup::new(vec![file]))
+                        .with_projection_indices(Some(vec![0usize, 1, 2]))
+                        .unwrap()
+                        .with_expr_adapter(field_id_expr_adapter())
+                        .build();
+                ParquetFormat::default()
+                    .create_physical_plan(&ctx.state(), file_scan_config)
+                    .await
                     .unwrap()
-                    .iter()
-                    .map(|x| x.unwrap())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(kept, vec![40, 60, 70]);
+            };
+
+            // (a) The raw scan emits the surviving rows with their TRUE row numbers.
+            let task_ctx = ctx.task_ctx();
+            let raw = collect(build_scan().await, task_ctx.clone()).await.unwrap();
+            let row_number_idx = raw[0].schema().index_of(ROW_NUMBER_COLUMN).unwrap();
+            let v: Vec<i64> = raw
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let positions: Vec<i64> = raw
+                .iter()
+                .flat_map(|b| {
+                    b.column(row_number_idx)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(v, vec![40, 50, 60, 70]);
+            assert_eq!(
+                positions,
+                vec![4, 5, 6, 7],
+                "row numbers must be the true file positions after the first row group is pruned"
+            );
+
+            // (b) The DV deletes absolute position 5 (value 50). The internal
+            // columns are stripped, leaving just `v`.
+            let mut dvs = HashMap::new();
+            let mut tm = RoaringTreemap::new();
+            tm.insert(5);
+            dvs.insert(util::strip_prefix(data_path), DeletionVector::from(tm));
+            let dv_plan = Arc::new(
+                dv_exec::IcebergDvExec::try_new(
+                    build_scan().await,
+                    Arc::new(dvs),
+                    DATA_FILE_PATH_COLUMN,
+                    ROW_NUMBER_COLUMN,
+                    /* strip_path_col */ true,
+                )
+                .unwrap(),
+            );
+            let filtered = collect(dv_plan, task_ctx).await.unwrap();
+            assert_eq!(filtered[0].num_columns(), 1, "internal columns stripped");
+            let kept: Vec<i64> = filtered
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(kept, vec![40, 60, 70]);
+        }
     }
 
     #[tokio::test]
