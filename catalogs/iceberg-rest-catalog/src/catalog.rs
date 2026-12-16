@@ -432,7 +432,7 @@ impl Catalog for RestCatalog {
         let Some(object_store) = self.cache.read().unwrap().get(&identifier).cloned() else {
             return Err(Error::NotFound(format!(
                 "Object store for table {}",
-                &identifier
+                identifier
             )));
         };
 

@@ -137,7 +137,7 @@ impl fmt::Display for Schema {
         write!(
             f,
             "{}",
-            &serde_json::to_string(self).map_err(|_| fmt::Error)?,
+            serde_json::to_string(self).map_err(|_| fmt::Error)?,
         )
     }
 }

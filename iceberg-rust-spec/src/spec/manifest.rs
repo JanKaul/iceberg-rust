@@ -559,7 +559,7 @@ pub fn partition_value_schema(spec: &[BoundPartitionField<'_>]) -> Result<String
                     + field.name()
                     + r#"", 
                     "type":  ["null",""#
-                    + &format!("{}", &data_type)
+                    + &format!("{}", data_type)
                     + r#""],
                     "field-id": "#
                     + &field.field_id().to_string()
