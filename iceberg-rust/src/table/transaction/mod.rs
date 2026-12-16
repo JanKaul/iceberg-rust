@@ -105,9 +105,8 @@ impl<'table> TableTransaction<'table> {
     /// Makes an existing schema the table's current schema
     ///
     /// Together with [`add_schema`](Self::add_schema) this evolves the schema: add the new
-    /// schema, then make it current in the same transaction. The schema is used as given, so it
-    /// must carry a schema id that is not used yet. Existing data files keep being read through
-    /// their field ids.
+    /// schema, then make it current in the same transaction. Existing data files keep being read
+    /// through their field ids.
     ///
     /// # Arguments
     /// * `schema_id` - The id of the schema to make current; it must exist in the table
@@ -115,6 +114,10 @@ impl<'table> TableTransaction<'table> {
     ///
     /// # Returns
     /// * `Self` - The transaction builder for method chaining
+    ///
+    /// # Errors
+    /// [`commit`](Self::commit) fails with `Error::NotFound` if no schema with `schema_id`
+    /// exists in the table metadata or was added earlier in this transaction
     pub fn set_current_schema(mut self, schema_id: i32) -> Self {
         self.operations[SET_CURRENT_SCHEMA_INDEX] = Some(Operation::SetCurrentSchema(schema_id));
         self

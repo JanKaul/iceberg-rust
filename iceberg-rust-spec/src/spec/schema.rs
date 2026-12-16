@@ -128,11 +128,7 @@ impl Schema {
     /// # Returns
     /// * The highest field id, or 0 if the schema has no fields
     pub fn highest_field_id(&self) -> i32 {
-        self.fields
-            .all_fields()
-            .map(|(id, _)| id)
-            .max()
-            .unwrap_or(0)
+        self.fields.highest_field_id()
     }
 }
 
