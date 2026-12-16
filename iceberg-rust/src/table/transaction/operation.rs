@@ -58,8 +58,10 @@ pub struct SequenceGroup {
 #[derive(Debug)]
 ///Table operations
 pub enum Operation {
-    /// Update schema
+    /// Add a schema to the table
     AddSchema(Schema),
+    /// Make an existing schema (possibly added earlier in the same transaction) the current one
+    SetCurrentSchema(i32),
     /// Update spec
     SetDefaultSpec(i32),
     /// Update table properties
@@ -850,7 +852,10 @@ impl Operation {
                     "Executing AddSchema operation: schema_id={:?}",
                     schema.schema_id()
                 );
-                let last_column_id = schema.fields().iter().map(|x| x.id).max();
+                // The last column id never decreases (a dropped column's id must not be reused),
+                // and nested ids (list elements, map keys/values) count too.
+                let last_column_id =
+                    Some(schema.highest_field_id().max(table_metadata.last_column_id));
                 Ok((
                     None,
                     vec![TableUpdate::AddSchema {
@@ -858,6 +863,18 @@ impl Operation {
                         last_column_id,
                     }],
                 ))
+            }
+            Operation::SetCurrentSchema(schema_id) => {
+                debug!(
+                    "Executing SetCurrentSchema operation: schema_id={}",
+                    schema_id
+                );
+                if !table_metadata.schemas.contains_key(&schema_id) {
+                    return Err(Error::NotFound(format!(
+                        "Cannot set current schema: schema {schema_id} doesn't exist"
+                    )));
+                }
+                Ok((None, vec![TableUpdate::SetCurrentSchema { schema_id }]))
             }
             Operation::SetDefaultSpec(spec_id) => {
                 debug!("Executing SetDefaultSpec operation: spec_id={}", spec_id);

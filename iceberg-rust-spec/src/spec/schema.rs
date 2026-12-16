@@ -59,6 +59,21 @@ impl Schema {
         SchemaBuilder::default()
     }
 
+    /// Creates a SchemaBuilder holding this schema's id, identifier field ids and fields
+    ///
+    /// # Returns
+    /// * A SchemaBuilder to derive a changed schema from this one, for example by adding fields
+    ///   with `with_struct_field` or giving it another id with `with_schema_id`
+    pub fn to_builder(&self) -> SchemaBuilder {
+        let mut fields = StructTypeBuilder::default();
+        fields.fields(self.fields.iter().cloned().collect());
+        SchemaBuilder {
+            schema_id: Some(self.schema_id),
+            identifier_field_ids: self.identifier_field_ids.clone(),
+            fields,
+        }
+    }
+
     /// Creates a new Schema from a StructType and associated metadata
     ///
     /// # Arguments
@@ -105,6 +120,15 @@ impl Schema {
                     .collect(),
             ),
         }
+    }
+
+    /// Returns the highest field id used anywhere in the schema, including the ids of
+    /// nested list elements, map keys/values and struct fields.
+    ///
+    /// # Returns
+    /// * The highest field id, or 0 if the schema has no fields
+    pub fn highest_field_id(&self) -> i32 {
+        self.fields.highest_field_id()
     }
 }
 
@@ -273,6 +297,50 @@ mod tests {
     use crate::spec::types::{PrimitiveType, Type};
 
     use super::*;
+
+    fn long(id: i32, name: &str) -> StructField {
+        StructField {
+            id,
+            name: name.to_string(),
+            required: false,
+            field_type: Type::Primitive(PrimitiveType::Long),
+            doc: None,
+            initial_default: None,
+            write_default: None,
+        }
+    }
+
+    #[test]
+    fn to_builder_derives_a_schema_from_an_existing_one() {
+        let schema = Schema::builder()
+            .with_schema_id(3)
+            .with_identifier_field_ids(vec![1])
+            .with_struct_field(long(1, "a"))
+            .with_struct_field(long(2, "b"))
+            .build()
+            .unwrap();
+
+        // Unchanged, it builds the same schema
+        assert_eq!(schema.to_builder().build().unwrap(), schema);
+
+        let evolved = schema
+            .to_builder()
+            .with_schema_id(4)
+            .with_struct_field(long(5, "c"))
+            .build()
+            .unwrap();
+        assert_eq!(*evolved.schema_id(), 4);
+        assert_eq!(evolved.identifier_field_ids(), &Some(vec![1]));
+        let fields: Vec<_> = evolved
+            .fields()
+            .iter()
+            .map(|f| (f.id, f.name.as_str()))
+            .collect();
+        assert_eq!(fields, [(1, "a"), (2, "b"), (5, "c")]);
+        assert_eq!(evolved.get(5).map(|f| f.name.as_str()), Some("c"));
+        // The schema it came from is untouched
+        assert_eq!(schema.fields().iter().count(), 2);
+    }
 
     #[test]
     fn schema() {
