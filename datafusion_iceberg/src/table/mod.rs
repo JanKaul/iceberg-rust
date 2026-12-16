@@ -43,6 +43,7 @@ use std::{
 use tokio::sync::mpsc::{self};
 use tracing::{instrument, Instrument};
 
+use crate::field_id_adapter::FieldIdPhysicalExprAdapterFactory;
 use crate::statistics::statistics_from_datafiles;
 use crate::{
     error::Error as DataFusionIcebergError,
@@ -1078,6 +1079,7 @@ async fn table_scan(
                             )
                             .with_file_group(FileGroup::new(vec![delete_file]))
                             .with_statistics(statistics.clone())
+                            .with_expr_adapter(Some(Arc::new(FieldIdPhysicalExprAdapterFactory)))
                             .build();
 
                             let left = ParquetFormat::default()
@@ -1089,6 +1091,9 @@ async fn table_scan(
                                     .with_file_group(FileGroup::new(data_files))
                                     .with_statistics(statistics)
                                     .with_projection_indices(Some(equality_projection))?
+                                    .with_expr_adapter(Some(Arc::new(
+                                        FieldIdPhysicalExprAdapterFactory,
+                                    )))
                                     .build();
 
                             let data_files_scan = ParquetFormat::default()
@@ -1166,6 +1171,7 @@ async fn table_scan(
                             .with_statistics(statistics)
                             .with_projection_indices(Some(equality_projection))?
                             .with_limit(limit)
+                            .with_expr_adapter(Some(Arc::new(FieldIdPhysicalExprAdapterFactory)))
                             .build();
 
                     let data_files_scan = ParquetFormat::default()
@@ -1259,6 +1265,7 @@ async fn table_scan(
                 .with_statistics(statistics.clone())
                 .with_projection_indices(Some(internal_projection.clone()))?
                 .with_limit(if dvs_present { None } else { limit })
+                .with_expr_adapter(Some(Arc::new(FieldIdPhysicalExprAdapterFactory)))
                 .build();
 
         let other_plan = ParquetFormat::default()
@@ -1292,6 +1299,7 @@ async fn table_scan(
             .with_output_ordering(vec![ordering.clone()])
             .with_projection_indices(Some(internal_projection.clone()))?
             .with_limit(if dvs_present { None } else { limit })
+            .with_expr_adapter(Some(Arc::new(FieldIdPhysicalExprAdapterFactory)))
             .build();
 
         let sorted_plan = ParquetFormat::default()

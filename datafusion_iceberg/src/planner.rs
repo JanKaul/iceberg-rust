@@ -260,11 +260,7 @@ async fn plan_create_view(
     let input_arrow_fields = node.0.input.schema().as_arrow().fields().clone();
     let source_arrow_ids: Vec<Option<i32>> = input_arrow_fields
         .iter()
-        .map(|f| {
-            f.metadata()
-                .get(iceberg_rust::spec::arrow::schema::PARQUET_FIELD_ID_META_KEY)
-                .and_then(|s| s.parse::<i32>().ok())
-        })
+        .map(|f| iceberg_rust::spec::arrow::schema::parquet_field_id(f))
         .collect();
     let stripped: datafusion::arrow::datatypes::Fields = input_arrow_fields
         .iter()

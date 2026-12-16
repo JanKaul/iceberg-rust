@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use arrow::array::{Array, Int64Array, LargeStringArray, StringArray, StringViewArray};
 use futures::{stream, StreamExt, TryStreamExt};
 use iceberg_rust_spec::{
-    arrow::schema::PARQUET_FIELD_ID_META_KEY,
+    arrow::schema::parquet_field_id,
     spec::{
         deletion_vector::DeletionVector,
         manifest::{FileFormat, ManifestEntry},
@@ -205,13 +205,7 @@ fn field_index_by_id(schema: &arrow::datatypes::Schema, field_id: i32) -> Result
     schema
         .fields()
         .iter()
-        .position(|field| {
-            field
-                .metadata()
-                .get(PARQUET_FIELD_ID_META_KEY)
-                .and_then(|value| value.parse::<i32>().ok())
-                == Some(field_id)
-        })
+        .position(|field| parquet_field_id(field) == Some(field_id))
         .ok_or_else(|| {
             Error::InvalidFormat(format!(
                 "position delete file is missing reserved field id {field_id}"
