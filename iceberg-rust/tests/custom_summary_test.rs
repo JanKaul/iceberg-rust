@@ -267,3 +267,32 @@ async fn test_table_transaction_custom_summary_without_snapshot() {
     assert_eq!(table.metadata().snapshots.len(), snapshots_before);
     assert_eq!(current_summary(&table), summary_before);
 }
+
+/// The spec size keys accumulate across appends and are read back from the stored metadata
+#[tokio::test]
+async fn test_table_transaction_size_keys_roundtrip() {
+    let mut table = create_table("test_size_keys").await;
+
+    let mut total = 0;
+    for _ in 0..2 {
+        let files = write_files(&table).await;
+        let added: i64 = files.iter().map(|f| f.file_size_in_bytes()).sum();
+        total += added;
+        table
+            .new_transaction(None)
+            .append_data(files)
+            .commit()
+            .await
+            .unwrap();
+
+        let summary = current_summary(&table);
+        assert_eq!(summary["added-files-size"], added.to_string());
+        assert_eq!(summary["total-files-size"], total.to_string());
+    }
+
+    let json = serde_json::to_string(table.metadata()).unwrap();
+    let parsed: iceberg_rust_spec::spec::table_metadata::TableMetadata =
+        serde_json::from_str(&json).unwrap();
+    let summary = parsed.current_snapshot(None).unwrap().unwrap().summary();
+    assert_eq!(summary.other["total-files-size"], total.to_string());
+}

@@ -1249,6 +1249,48 @@ pub fn compute_n_splits(
 mod tests {
     use super::*;
 
+    fn file_of(content: Content, size: i64) -> DataFile {
+        DataFile::builder()
+            .with_content(content)
+            .with_file_path("s3://bucket/f.parquet".to_string())
+            .with_file_format(iceberg_rust_spec::spec::manifest::FileFormat::Parquet)
+            .with_partition(iceberg_rust_spec::spec::values::Struct::from_iter(vec![]))
+            .with_record_count(1)
+            .with_file_size_in_bytes(size)
+            .with_column_sizes(None)
+            .with_value_counts(None)
+            .with_null_value_counts(None)
+            .with_nan_value_counts(None)
+            .with_distinct_counts(None)
+            .with_lower_bounds(None)
+            .with_upper_bounds(None)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_added_files_size_counts_delete_files_and_survives_append_summary() {
+        let data = file_of(Content::Data, 100);
+        let delete = file_of(Content::PositionDeletes, 10);
+        let mut summary =
+            update_snapshot_summary(None, std::iter::once(&data), std::iter::once(&delete));
+        // Merged the same way the append operation does it
+        summary.extend(append_summary(&[data.clone(), delete.clone()]).unwrap());
+        assert_eq!(summary[ADDED_FILES_SIZE], "110");
+        assert_eq!(summary[TOTAL_FILES_SIZE], "110");
+        assert_eq!(summary["added-data-files"], "1");
+
+        // The summary survives a serde roundtrip with the spec keys
+        let snapshot_summary = Summary {
+            operation: SnapshotOperation::Append,
+            other: summary,
+        };
+        let json = serde_json::to_string(&snapshot_summary).unwrap();
+        let parsed: Summary = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, snapshot_summary);
+        assert_eq!(parsed.other[TOTAL_FILES_SIZE], "110");
+    }
+
     #[test]
     fn test_summary_emits_spec_size_keys_and_reads_legacy() {
         let old = Summary {
