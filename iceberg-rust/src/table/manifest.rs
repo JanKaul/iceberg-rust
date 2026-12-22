@@ -43,6 +43,29 @@ use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::error::Error;
 
+// Append an entry to a manifest. A data file carries `distinct_counts` only if the schema of the
+// manifest has the field (see `ManifestEntry::schema_with_distinct_counts`), so drop it otherwise.
+fn append_entry(writer: &mut AvroWriter<'_, Vec<u8>>, entry: ManifestEntry) -> Result<(), Error> {
+    let mut value = apache_avro::to_value(entry)?;
+    if !writer
+        .schema()
+        .canonical_form()
+        .contains("\"distinct_counts\"")
+    {
+        if let AvroValue::Record(fields) = &mut value {
+            for (name, field) in fields.iter_mut() {
+                if name == "data_file" {
+                    if let AvroValue::Record(data_file) = field {
+                        data_file.retain(|(name, _)| name != "distinct_counts");
+                    }
+                }
+            }
+        }
+    }
+    writer.append(value)?;
+    Ok(())
+}
+
 type ReaderZip<'a, R> = Zip<AvroReader<'a, R>, Repeat<Arc<(Schema, PartitionSpec, FormatVersion)>>>;
 type ReaderMap<'a, R> = Map<
     ReaderZip<'a, R>,
@@ -384,7 +407,7 @@ impl<'schema, 'metadata> ManifestWriter<'schema, 'metadata> {
             if entry.snapshot_id().is_none() {
                 *entry.snapshot_id_mut() = Some(manifest.added_snapshot_id);
             }
-            writer.append_ser(entry)?;
+            append_entry(&mut writer, entry)?;
         }
 
         manifest.sequence_number = table_metadata.last_sequence_number + 1;
@@ -559,7 +582,7 @@ impl<'schema, 'metadata> ManifestWriter<'schema, 'metadata> {
                 filtered_stats.removed_data_files += 1;
                 *entry.status_mut() = Status::Deleted;
                 *entry.snapshot_id_mut() = Some(snapshot_id);
-                writer.append_ser(entry)?;
+                append_entry(&mut writer, entry)?;
             } else {
                 existing_files += 1;
                 existing_rows += entry.data_file().record_count();
@@ -570,7 +593,7 @@ impl<'schema, 'metadata> ManifestWriter<'schema, 'metadata> {
                     );
                 }
                 *entry.status_mut() = Status::Existing;
-                writer.append_ser(entry)?;
+                append_entry(&mut writer, entry)?;
             }
         }
 
@@ -709,7 +732,7 @@ impl<'schema, 'metadata> ManifestWriter<'schema, 'metadata> {
             }
         }
 
-        self.writer.append_ser(manifest_entry)?;
+        append_entry(&mut self.writer, manifest_entry)?;
 
         match status {
             Status::Added => {
@@ -962,6 +985,71 @@ fn update_partitions(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    fn an_entry_is_written_with_or_without_distinct_counts(#[case] distinct_counts: bool) {
+        use super::*;
+        use iceberg_rust_spec::spec::manifest::partition_value_schema;
+        use iceberg_rust_spec::spec::manifest::{
+            AvroMap, Content, DataFile, FileFormat, ManifestEntry, Status,
+        };
+
+        let counts = AvroMap(std::collections::HashMap::from([(1, 3_i64)]));
+        let entry = ManifestEntry::builder()
+            .with_format_version(FormatVersion::V2)
+            .with_status(Status::Added)
+            .with_snapshot_id(1)
+            .with_sequence_number(1)
+            .with_data_file(
+                DataFile::builder()
+                    .with_content(Content::Data)
+                    .with_file_path("s3://bucket/f.parquet".to_string())
+                    .with_file_format(FileFormat::Parquet)
+                    .with_partition(Struct::from_iter(vec![]))
+                    .with_record_count(3)
+                    .with_file_size_in_bytes(10)
+                    .with_column_sizes(None)
+                    .with_value_counts(None)
+                    .with_null_value_counts(None)
+                    .with_nan_value_counts(None)
+                    .with_distinct_counts(Some(counts))
+                    .with_lower_bounds(None)
+                    .with_upper_bounds(None)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let schema = ManifestEntry::schema_with_distinct_counts(
+            &partition_value_schema(&[]).unwrap(),
+            &FormatVersion::V2,
+            distinct_counts,
+        )
+        .unwrap();
+        let mut writer = AvroWriter::new(&schema, Vec::new());
+        append_entry(&mut writer, entry).unwrap();
+        let bytes = writer.into_inner().unwrap();
+
+        let record = AvroReader::new(&bytes[..])
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let AvroValue::Record(fields) = record else {
+            panic!("not a record")
+        };
+        let (_, AvroValue::Record(data_file)) =
+            fields.iter().find(|(n, _)| n == "data_file").unwrap()
+        else {
+            panic!("no data file")
+        };
+        assert_eq!(
+            data_file.iter().any(|(n, _)| n == "distinct_counts"),
+            distinct_counts
+        );
+    }
 
     // -- TestManifestReader (15) --
     #[rstest]

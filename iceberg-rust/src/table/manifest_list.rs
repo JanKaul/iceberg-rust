@@ -54,9 +54,10 @@ fn manifest_schema_for_spec(
     added_snapshot_id: Option<i64>,
 ) -> Result<AvroSchema, Error> {
     let fields = table_metadata.partition_fields_for_spec(partition_spec_id, added_snapshot_id)?;
-    ManifestEntry::schema(
+    ManifestEntry::schema_with_distinct_counts(
         &partition_value_schema(&fields)?,
         &table_metadata.format_version,
+        table_metadata.distinct_counts_enabled(),
     )
     .map_err(Error::from)
 }
@@ -1327,9 +1328,10 @@ impl<'schema, 'metadata> ManifestListWriter<'schema, 'metadata> {
             .map(|x| x.name())
             .collect::<SmallVec<[_; 4]>>();
 
-        let manifest_schema = ManifestEntry::schema(
+        let manifest_schema = ManifestEntry::schema_with_distinct_counts(
             &partition_value_schema(&partition_fields)?,
             &self.table_metadata.format_version,
+            self.table_metadata.distinct_counts_enabled(),
         )?;
 
         let selected_manifest = match content {

@@ -205,6 +205,14 @@ pub struct TableMetadata {
 }
 
 impl TableMetadata {
+    /// Whether the manifests of the table carry `distinct_counts`, which is off unless the table
+    /// property `write.metadata.metrics.distinct-counts.enabled` is `true`.
+    pub fn distinct_counts_enabled(&self) -> bool {
+        self.properties
+            .get(WRITE_METADATA_METRICS_DISTINCT_COUNTS_ENABLED)
+            .is_some_and(|x| x == "true")
+    }
+
     /// Gets the table's current schema (`current-schema-id`).
     ///
     /// Per the Iceberg spec the table's authoritative schema is

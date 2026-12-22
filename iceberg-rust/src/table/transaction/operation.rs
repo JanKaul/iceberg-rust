@@ -511,9 +511,10 @@ impl Operation {
                         .map_err(Error::from)
                 });
 
-                let manifest_schema = ManifestEntry::schema(
+                let manifest_schema = ManifestEntry::schema_with_distinct_counts(
                     &partition_value_schema(&partition_fields)?,
                     &table_metadata.format_version,
+                    table_metadata.distinct_counts_enabled(),
                 )?;
 
                 let snapshot_uuid = &uuid::Uuid::new_v4().to_string();

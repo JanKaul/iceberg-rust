@@ -326,10 +326,20 @@ impl From<ManifestEntryV1> for ManifestEntryV2 {
 }
 
 impl ManifestEntry {
-    /// Get schema of manifest entry.
+    /// Get schema of manifest entry, with the `distinct_counts` field of a v1/v2 data file.
     pub fn schema(
         partition_schema: &str,
         format_version: &FormatVersion,
+    ) -> Result<AvroSchema, Error> {
+        Self::schema_with_distinct_counts(partition_schema, format_version, true)
+    }
+
+    /// Get schema of manifest entry for writing. Without `distinct_counts` the manifests of a
+    /// v1/v2 table can be read by readers that don't expect the field, like pyiceberg.
+    pub fn schema_with_distinct_counts(
+        partition_schema: &str,
+        format_version: &FormatVersion,
+        distinct_counts: bool,
     ) -> Result<AvroSchema, Error> {
         let schema = match format_version {
             FormatVersion::V1 => {
@@ -440,7 +450,20 @@ impl ManifestEntry {
         }"#
             }
         };
-        AvroSchema::parse_str(&schema).map_err(Into::into)
+        if distinct_counts {
+            return AvroSchema::parse_str(&schema).map_err(Into::into);
+        }
+        let mut schema: serde_json::Value = serde_json::from_str(&schema)?;
+        if let Some(fields) = schema
+            .pointer_mut("/fields")
+            .and_then(|f| f.as_array_mut())
+            .and_then(|f| f.iter_mut().find(|f| f["name"] == "data_file"))
+            .and_then(|f| f.pointer_mut("/type/fields"))
+            .and_then(|f| f.as_array_mut())
+        {
+            fields.retain(|f| f["name"] != "distinct_counts");
+        }
+        AvroSchema::parse_str(&schema.to_string()).map_err(Into::into)
     }
 }
 
@@ -2834,6 +2857,25 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn distinct_counts_are_left_out_of_the_schema_on_request() {
+        let partition_schema = partition_value_schema(&[]).unwrap();
+        for version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
+            let has = |distinct_counts| {
+                ManifestEntry::schema_with_distinct_counts(
+                    &partition_schema,
+                    &version,
+                    distinct_counts,
+                )
+                .unwrap()
+                .canonical_form()
+                .contains("distinct_counts")
+            };
+            assert!(!has(false));
+            assert_eq!(has(true), version != FormatVersion::V3);
+        }
     }
 
     #[test]
