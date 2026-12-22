@@ -57,8 +57,8 @@ use iceberg_rust_spec::{
         values::Value,
     },
     table_metadata::{
-        self, WRITE_DATA_PATH, WRITE_METADATA_METRICS_DISTINCT_COUNTS_ENABLED,
-        WRITE_OBJECT_STORAGE_ENABLED, WRITE_PARQUET_BLOOM_FILTER_ENABLED_COLUMN_PREFIX,
+        self, WRITE_DATA_PATH, WRITE_OBJECT_STORAGE_ENABLED,
+        WRITE_PARQUET_BLOOM_FILTER_ENABLED_COLUMN_PREFIX,
         WRITE_PARQUET_BLOOM_FILTER_FPP_COLUMN_PREFIX, WRITE_PARQUET_BLOOM_FILTER_NDV_COLUMN_PREFIX,
         WRITE_PARQUET_COMPRESSION_CODEC, WRITE_PARQUET_COMPRESSION_LEVEL,
         WRITE_PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX, WRITE_PARQUET_DICT_SIZE_BYTES,
@@ -630,9 +630,7 @@ async fn create_arrow_writer(
 
     let writer = BufWriter::new(object_store.clone(), parquet_path.clone().into());
 
-    let estimate_distinct_count = table_properties
-        .get(WRITE_METADATA_METRICS_DISTINCT_COUNTS_ENABLED)
-        .is_some_and(|x| x == "true");
+    let estimate_distinct_count = table_metadata::distinct_counts_enabled(table_properties);
 
     let mut props_builder = WriterProperties::builder().set_compression(Compression::ZSTD(
         ZstdLevel::try_new(DEFAULT_ZSTD_LEVEL_VALUE)?,

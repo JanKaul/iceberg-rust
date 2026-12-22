@@ -204,13 +204,18 @@ pub struct TableMetadata {
     pub next_row_id: i64,
 }
 
+/// Whether the table properties turn on `write.metadata.metrics.distinct-counts.enabled`.
+pub fn distinct_counts_enabled(properties: &HashMap<String, String>) -> bool {
+    properties
+        .get(WRITE_METADATA_METRICS_DISTINCT_COUNTS_ENABLED)
+        .is_some_and(|x| x == "true")
+}
+
 impl TableMetadata {
     /// Whether the manifests of the table carry `distinct_counts`, which is off unless the table
     /// property `write.metadata.metrics.distinct-counts.enabled` is `true`.
     pub fn distinct_counts_enabled(&self) -> bool {
-        self.properties
-            .get(WRITE_METADATA_METRICS_DISTINCT_COUNTS_ENABLED)
-            .is_some_and(|x| x == "true")
+        distinct_counts_enabled(&self.properties)
     }
 
     /// Gets the table's current schema (`current-schema-id`).

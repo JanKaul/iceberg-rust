@@ -22,10 +22,7 @@ use iceberg_rust::file_format::parquet::{
 };
 use iceberg_rust::object_store::Bucket;
 use iceberg_rust::spec::partition::BoundPartitionField;
-use iceberg_rust::spec::table_metadata::{
-    self, TableMetadata, WRITE_METADATA_METRICS_DISTINCT_COUNTS_ENABLED,
-    WRITE_OBJECT_STORAGE_ENABLED,
-};
+use iceberg_rust::spec::table_metadata::{self, TableMetadata, WRITE_OBJECT_STORAGE_ENABLED};
 use itertools::Itertools;
 use lru::LruCache;
 use object_store::path::Path;
@@ -1718,11 +1715,7 @@ async fn write_parquet_files(
         ..Default::default()
     };
     table_parquet_options.set("compression", "zstd(3)")?;
-    if metadata
-        .properties
-        .get(WRITE_METADATA_METRICS_DISTINCT_COUNTS_ENABLED)
-        .is_some_and(|x| x == "true")
-    {
+    if metadata.distinct_counts_enabled() {
         table_parquet_options.set(
             &format!("metadata::{ICEBERG_ESTIMATE_INT64_DISTINCT_COUNT_META_KEY}"),
             "true",

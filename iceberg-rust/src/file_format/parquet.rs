@@ -16,7 +16,7 @@ use iceberg_rust_spec::{
         types::Type,
         values::{PhysicalTypeHint, Struct, Value},
     },
-    table_metadata::WRITE_METADATA_METRICS_DISTINCT_COUNTS_ENABLED,
+    table_metadata::distinct_counts_enabled,
 };
 use parquet::file::metadata::ParquetMetaData;
 use tracing::instrument;
@@ -72,9 +72,7 @@ pub fn parquet_to_datafile(
     equality_ids: Option<&[i32]>,
     table_properties: &HashMap<String, String>,
 ) -> Result<DataFile, Error> {
-    let write_distinct_counts = table_properties
-        .get(WRITE_METADATA_METRICS_DISTINCT_COUNTS_ENABLED)
-        .is_some_and(|x| x == "true");
+    let write_distinct_counts = distinct_counts_enabled(table_properties);
     let mut partition = partition_fields
         .iter()
         .map(|field| Ok((field.name().to_owned(), None)))
