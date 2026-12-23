@@ -1024,6 +1024,7 @@ pub struct DataFileV2 {
     /// Map from column id to number of NaN values
     pub nan_value_counts: Option<AvroMap<i64>>,
     /// Map from column id to number of distinct values in the column.
+    #[cfg_attr(not(feature = "distinct-counts"), serde(skip_serializing))]
     pub distinct_counts: Option<AvroMap<i64>>,
     /// Map from column id to lower bound in the column
     pub lower_bounds: Option<AvroMap<ByteBuf>>,
@@ -1057,6 +1058,7 @@ pub struct DataFileV1 {
     /// File ordinal
     pub file_ordinal: Option<i32>,
     /// Columns to sort
+    #[serde(skip_serializing)]
     pub sort_columns: Option<Vec<i32>>,
     /// Map from column id to total size on disk
     pub column_sizes: Option<AvroMap<i64>>,
@@ -1067,6 +1069,7 @@ pub struct DataFileV1 {
     /// Map from column id to number of NaN values
     pub nan_value_counts: Option<AvroMap<i64>>,
     /// Map from column id to number of distinct values in the column.
+    #[cfg_attr(not(feature = "distinct-counts"), serde(skip_serializing))]
     pub distinct_counts: Option<AvroMap<i64>>,
     /// Map from column id to lower bound in the column
     pub lower_bounds: Option<AvroMap<ByteBuf>>,
@@ -1180,6 +1183,40 @@ impl From<DataFileV1> for DataFileV2 {
     }
 }
 
+/// Deprecated `distinct_counts` field of the v1/v2 data file schema. Other readers, like pyiceberg,
+/// can't read manifests that have it.
+#[cfg(feature = "distinct-counts")]
+const DISTINCT_COUNTS_FIELD: &str = r#"                {
+                    "name": "distinct_counts",
+                    "type": [
+                        "null",
+                        {
+                            "type": "array",
+                            "logicalType": "map",
+                            "items": {
+                                "type": "record",
+                                "name": "k123_v124",
+                                "fields": [
+                                    {
+                                        "name": "key",
+                                        "type": "int",
+                                        "field-id": 123
+                                    },
+                                    {
+                                        "name": "value",
+                                        "type": "long",
+                                        "field-id": 124
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                    "default": null,
+                    "field-id": 111
+                },"#;
+#[cfg(not(feature = "distinct-counts"))]
+const DISTINCT_COUNTS_FIELD: &str = "";
+
 impl DataFileV1 {
     /// Get schema
     pub fn schema(partition_schema: &str) -> String {
@@ -1228,19 +1265,6 @@ impl DataFileV1 {
                     ],
                     "default": null,
                     "field-id": 106
-                },
-                {
-                    "name": "sort_columns",
-                    "type": [
-                        "null",
-                        {
-                            "type": "array",
-                            "items": "int",
-                            "element-id": 112
-                        }
-                    ],
-                    "default": null,
-                    "field-id": 107
                 },
                 {
                     "name": "column_sizes",
@@ -1354,35 +1378,8 @@ impl DataFileV1 {
                     "default": null,
                     "field-id": 137
                 },
-                {
-                    "name": "distinct_counts",
-                    "type": [
-                        "null",
-                        {
-                            "type": "array",
-                            "logicalType": "map",
-                            "items": {
-                                "type": "record",
-                                "name": "k123_v124",
-                                "fields": [
-                                    {
-                                        "name": "key",
-                                        "type": "int",
-                                        "field-id": 123
-                                    },
-                                    {
-                                        "name": "value",
-                                        "type": "long",
-                                        "field-id": 124
-                                    }
-                                ]
-                            }
-                        }
-                    ],
-                    "default": null,
-                    "field-id": 111
-                },
-                {
+"# + DISTINCT_COUNTS_FIELD
+            + r#"                {
                     "name": "lower_bounds",
                     "type": [
                         "null",
@@ -1923,35 +1920,8 @@ impl DataFileV2 {
                     "default": null,
                     "field-id": 137
                 },
-                {
-                    "name": "distinct_counts",
-                    "type": [
-                        "null",
-                        {
-                            "type": "array",
-                            "logicalType": "map",
-                            "items": {
-                                "type": "record",
-                                "name": "k123_v124",
-                                "fields": [
-                                    {
-                                        "name": "key",
-                                        "type": "int",
-                                        "field-id": 123
-                                    },
-                                    {
-                                        "name": "value",
-                                        "type": "long",
-                                        "field-id": 124
-                                    }
-                                ]
-                            }
-                        }
-                    ],
-                    "default": null,
-                    "field-id": 111
-                },
-                {
+"# + DISTINCT_COUNTS_FIELD
+            + r#"                {
                     "name": "lower_bounds",
                     "type": [
                         "null",
@@ -2867,6 +2837,73 @@ mod tests {
         for record in reader {
             let result = apache_avro::from_value::<Struct>(&record.unwrap()).unwrap();
             assert_eq!(partition_values, result);
+        }
+    }
+
+    #[test]
+    fn distinct_counts_are_only_written_with_the_feature() {
+        let counts = || Some(AvroMap(HashMap::from([(1, 3_i64)])));
+        for version in [FormatVersion::V1, FormatVersion::V2] {
+            let schema =
+                ManifestEntry::schema(&partition_value_schema(&[]).unwrap(), &version).unwrap();
+            let entry = ManifestEntry::builder()
+                .with_format_version(version)
+                .with_status(Status::Added)
+                .with_snapshot_id(1)
+                .with_sequence_number(1)
+                .with_data_file(
+                    DataFile::builder()
+                        .with_content(Content::Data)
+                        .with_file_path("s3://bucket/f.parquet".to_string())
+                        .with_file_format(FileFormat::Parquet)
+                        .with_partition(Struct::from_iter(vec![]))
+                        .with_record_count(3)
+                        .with_file_size_in_bytes(10)
+                        .with_column_sizes(None)
+                        .with_value_counts(counts())
+                        .with_null_value_counts(None)
+                        .with_nan_value_counts(None)
+                        .with_distinct_counts(counts())
+                        .with_lower_bounds(Some(HashMap::from([(1, Value::Int(7))])))
+                        .with_upper_bounds(None)
+                        .build()
+                        .unwrap(),
+                )
+                .build()
+                .unwrap();
+            let mut writer = apache_avro::Writer::new(&schema, vec![]);
+            writer.append_ser(entry).unwrap();
+            let bytes = writer.into_inner().unwrap();
+
+            let value = apache_avro::Reader::new(&bytes[..])
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            let has_field = |name: &str| format!("{value:?}").contains(name);
+            assert_eq!(
+                has_field("distinct_counts"),
+                cfg!(feature = "distinct-counts")
+            );
+            assert!(!has_field("sort_columns"));
+
+            let data_file = match version {
+                FormatVersion::V1 => DataFileV2::from(
+                    apache_avro::from_value::<ManifestEntryV1>(&value)
+                        .unwrap()
+                        .data_file,
+                ),
+                _ => {
+                    apache_avro::from_value::<ManifestEntryV2>(&value)
+                        .unwrap()
+                        .data_file
+                }
+            };
+            let expected = cfg!(feature = "distinct-counts").then(counts).flatten();
+            assert_eq!(data_file.distinct_counts, expected);
+            // The fields around it are still read from the right position
+            assert_eq!(data_file.value_counts, counts());
+            assert!(data_file.lower_bounds.is_some());
         }
     }
 }

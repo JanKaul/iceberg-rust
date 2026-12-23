@@ -2,6 +2,7 @@ test: test-iceberg-rust-spec test-iceberg-rust test-datafusion_iceberg
 
 test-iceberg-rust-spec:
 	cargo test -p iceberg-rust-spec --lib
+	cargo test -p iceberg-rust-spec --lib --features distinct-counts
 
 test-iceberg-rust:
 	cargo test -p iceberg-rust --lib
