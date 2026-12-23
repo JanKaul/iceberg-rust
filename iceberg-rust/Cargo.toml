@@ -47,4 +47,6 @@ iceberg-sql-catalog = { path = "../catalogs/iceberg-sql-catalog" }
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "sync"] }
 
 [features]
+# See the feature of the same name in iceberg-rust-spec
+distinct-counts = ["iceberg-rust-spec/distinct-counts"]
 test-utils = []
