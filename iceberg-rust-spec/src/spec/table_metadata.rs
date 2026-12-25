@@ -392,7 +392,9 @@ impl TableMetadata {
         match snapshot_id {
             Some(snapshot_id) => Ok(self.snapshots.get(&snapshot_id)),
             None => {
-                if self.snapshots.is_empty()
+                // Main may be unborn while snapshots exist only on other (or removed) branches
+                if snapshot_ref.is_none()
+                    || self.snapshots.is_empty()
                     || (snapshot_ref.is_some() && snapshot_ref != Some("main"))
                 {
                     Ok(None)

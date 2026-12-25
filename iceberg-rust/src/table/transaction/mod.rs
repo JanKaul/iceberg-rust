@@ -50,7 +50,8 @@ pub(crate) static UPDATE_PROPERTIES_INDEX: usize = 7;
 pub(crate) static SET_SNAPSHOT_REF_INDEX: usize = 8;
 pub(crate) static EXPIRE_SNAPSHOTS_INDEX: usize = 9;
 pub(crate) static REPLACE_SORT_ORDER_INDEX: usize = 10;
-pub(crate) static NUM_OPERATIONS: usize = 11;
+pub(crate) static REMOVE_SNAPSHOT_REF_INDEX: usize = 11;
+pub(crate) static NUM_OPERATIONS: usize = 12;
 
 /// A transaction that can perform multiple operations on a table atomically
 ///
@@ -445,6 +446,13 @@ impl<'table> TableTransaction<'table> {
     /// ```
     pub fn set_snapshot_ref(mut self, entry: (String, SnapshotReference)) -> Self {
         self.operations[SET_SNAPSHOT_REF_INDEX] = Some(Operation::SetSnapshotRef(entry));
+        self
+    }
+
+    /// Removes a branch or tag (a no-op if it doesn't exist). Applied after `set_snapshot_ref`
+    /// when both are in the same transaction.
+    pub fn remove_snapshot_ref(mut self, name: String) -> Self {
+        self.operations[REMOVE_SNAPSHOT_REF_INDEX] = Some(Operation::RemoveSnapshotRef(name));
         self
     }
 
