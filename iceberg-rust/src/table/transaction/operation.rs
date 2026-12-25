@@ -1,6 +1,6 @@
 /*!
  * Defines the different [Operation]s on a [Table].
-*/
+ */
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -699,17 +699,6 @@ impl Operation {
                     )));
                 }
 
-                let non_data_manifests = manifests_to_overwrite
-                    .iter()
-                    .filter(|path| current_manifests.get(*path) != Some(&ManifestListContent::Data))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if !non_data_manifests.is_empty() {
-                    return Err(Error::InvalidFormat(format!(
-                        "Overwrite can only target data manifests: {non_data_manifests:?}"
-                    )));
-                }
-
                 let (mut manifest_list_writer, manifests_to_overwrite) = if n_data_files == 0 {
                     ManifestListWriter::from_existing_for_deletion(
                         &bytes,
@@ -1220,6 +1209,26 @@ pub(crate) fn update_snapshot_summary_by_filtered_stats(
     subtract_from_summary("total-data-files", stats.removed_data_files.into(), false);
     subtract_from_summary(TOTAL_FILES_SIZE, stats.removed_file_size_bytes, false);
     subtract_from_summary(REMOVED_FILES_SIZE, stats.removed_file_size_bytes, true);
+    subtract_from_summary(
+        "total-delete-files",
+        stats.removed_delete_files.into(),
+        false,
+    );
+    subtract_from_summary(
+        "removed-delete-files",
+        stats.removed_delete_files.into(),
+        true,
+    );
+    subtract_from_summary(
+        "total-equality-deletes",
+        stats.removed_equality_deletes,
+        false,
+    );
+    subtract_from_summary(
+        "removed-equality-deletes",
+        stats.removed_equality_deletes,
+        true,
+    );
 }
 
 pub(crate) fn new_manifest_location(
@@ -1566,6 +1575,101 @@ mod tests {
             .with_upper_bounds(None)
             .build()
             .unwrap()
+    }
+
+    fn equality_delete_file(path: &str, rows: i64) -> DataFile {
+        DataFile::builder()
+            .with_content(Content::EqualityDeletes)
+            .with_file_path(path.to_string())
+            .with_file_format(FileFormat::Parquet)
+            .with_partition(Struct::from_iter(Vec::<(String, Option<Value>)>::new()))
+            .with_record_count(rows)
+            .with_file_size_in_bytes(100)
+            .with_column_sizes(None)
+            .with_value_counts(None)
+            .with_null_value_counts(None)
+            .with_nan_value_counts(None)
+            .with_distinct_counts(None)
+            .with_lower_bounds(None)
+            .with_upper_bounds(None)
+            .with_equality_ids(Some(vec![1]))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn overwrite_removes_equality_delete_files() {
+        let mut metadata = sample_metadata(&[], None, &[]);
+        let store = Arc::new(InMemory::new());
+        let delete_path = "s3://tests/table/data/equality-delete.parquet";
+        let append = Operation::Append {
+            branch: None,
+            data_files: vec![data_file("s3://tests/table/data/a.parquet", 10)],
+            delete_files: vec![equality_delete_file(delete_path, 3)],
+            additional_summary: None,
+        };
+        let (_, updates) = append.execute(&metadata, store.clone()).await.unwrap();
+        crate::catalog::commit::apply_table_updates(&mut metadata, updates).unwrap();
+        let snapshot = metadata.current_snapshot(None).unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .summary()
+                .other
+                .get("total-delete-files")
+                .map(String::as_str),
+            Some("1")
+        );
+        let manifest_list = store
+            .get(&strip_prefix(snapshot.manifest_list()).into())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let delete_manifest = ManifestListReader::new(&manifest_list[..], &metadata)
+            .unwrap()
+            .find_map(|manifest| {
+                manifest
+                    .ok()
+                    .filter(|manifest| manifest.content == ManifestListContent::Deletes)
+            })
+            .unwrap();
+
+        let overwrite = Operation::Overwrite {
+            branch: None,
+            data_files: Vec::new(),
+            files_to_overwrite: HashMap::from([(
+                delete_manifest.manifest_path,
+                vec![delete_path.to_string()],
+            )]),
+            additional_summary: None,
+        };
+        let (_, updates) = overwrite.execute(&metadata, store.clone()).await.unwrap();
+        crate::catalog::commit::apply_table_updates(&mut metadata, updates).unwrap();
+
+        let snapshot = metadata.current_snapshot(None).unwrap().unwrap();
+        let summary = &snapshot.summary().other;
+        assert_eq!(
+            summary.get("total-delete-files").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            summary.get("removed-delete-files").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            summary.get("total-equality-deletes").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            summary.get("removed-equality-deletes").map(String::as_str),
+            Some("3")
+        );
+        // The data file is untouched
+        assert_eq!(
+            summary.get("total-data-files").map(String::as_str),
+            Some("1")
+        );
     }
 
     #[tokio::test]
@@ -2978,7 +3082,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(error, Error::InvalidFormat(message) if message.contains("data manifests"))
+            matches!(error, Error::InvalidFormat(message) if message.contains("position delete"))
         );
     }
 
