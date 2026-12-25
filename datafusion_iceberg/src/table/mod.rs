@@ -1,6 +1,6 @@
 /*!
  * Tableprovider to use iceberg table with datafusion.
-*/
+ */
 
 mod dv_exec;
 
@@ -588,7 +588,8 @@ async fn table_scan(
     // not opt in via `DataFusionTableConfig::enable_data_file_path_column`.
     // Whether it actually appears in the final output is decided by the
     // FileScanConfig projection and the IcebergDvExec strip flag below.
-    let data_file_path_col_idx = file_schema.fields().len() + table_partition_cols.len();
+    let n_partition_cols = table_partition_cols.len();
+    let data_file_path_col_idx = file_schema.fields().len() + n_partition_cols;
     let data_file_path_column = if enable_data_file_path_column {
         DATA_FILE_PATH_COLUMN.to_owned()
     } else {
@@ -607,6 +608,20 @@ async fn table_scan(
     if enable_manifest_file_path_column {
         table_partition_cols.push(Field::new(MANIFEST_FILE_PATH_COLUMN, DataType::Utf8, false));
     }
+    // The provider schema puts the optional path columns right after the table columns, but the
+    // scan schema has the partition columns in between: shift those indices accordingly.
+    let n_table_cols = file_schema.fields().len();
+    let provider_projection = projection.clone();
+    let projection: Vec<usize> = projection
+        .iter()
+        .map(|&p| {
+            if p < n_table_cols {
+                p
+            } else {
+                p + n_partition_cols
+            }
+        })
+        .collect();
     let row_number_column = unique_internal_column_name(
         file_schema.as_ref(),
         &table_partition_cols,
@@ -1324,7 +1339,7 @@ async fn table_scan(
 
     match plans.len() {
         0 => {
-            let projected_schema = arrow_schema.project(&projection)?;
+            let projected_schema = arrow_schema.project(&provider_projection)?;
             Ok(Arc::new(EmptyExec::new(Arc::new(projected_schema))))
         }
         1 => Ok(plans.remove(0)),
@@ -3558,6 +3573,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    // The optional path columns come right after the table columns in the provider schema, but the
+    // scan schema has the partition columns in between, so projections must account for them.
+    #[tokio::test]
+    pub async fn test_data_file_path_column_on_partitioned_table() {
+        let object_store = ObjectStoreBuilder::memory();
+        let catalog: Arc<dyn Catalog> = Arc::new(
+            SqlCatalog::new("sqlite://", "test", object_store)
+                .await
+                .unwrap(),
+        );
+        let field = |id, name: &str, primitive| StructField {
+            id,
+            name: name.to_string(),
+            required: true,
+            field_type: Type::Primitive(primitive),
+            doc: None,
+            initial_default: None,
+            write_default: None,
+        };
+        let schema = Schema::builder()
+            .with_struct_field(field(1, "id", PrimitiveType::Long))
+            .with_struct_field(field(2, "date", PrimitiveType::Date))
+            .build()
+            .unwrap();
+        let partition_spec = PartitionSpec::builder()
+            .with_partition_field(PartitionField::new(2, 1000, "day", Transform::Day))
+            .build()
+            .unwrap();
+        let table = Table::builder()
+            .with_name("orders")
+            .with_location("/test/orders")
+            .with_schema(schema)
+            .with_partition_spec(partition_spec)
+            .build(&["test".to_owned()], catalog)
+            .await
+            .unwrap();
+        let config = crate::table::DataFusionTableConfigBuilder::default()
+            .enable_data_file_path_column(true)
+            .enable_manifest_file_path_column(false)
+            .build()
+            .unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "orders",
+            Arc::new(DataFusionTable::new_with_config(
+                Tabular::Table(table),
+                None,
+                None,
+                None,
+                Some(config),
+            )),
+        )
+        .unwrap();
+
+        // An empty table plans to an empty scan with the projected schema
+        let query = "select id, __data_file_path from orders order by id";
+        assert_eq!(ctx.sql(query).await.unwrap().count().await.unwrap(), 0);
+
+        ctx.sql("INSERT INTO orders (id, date) VALUES (1, '2020-01-01'), (2, '2020-01-02')")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let batches = ctx.sql(query).await.unwrap().collect().await.unwrap();
+        let paths: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                datafusion::arrow::array::AsArray::as_string::<i32>(b.column(1))
+                    .iter()
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|p| p.ends_with(".parquet")));
     }
 
     #[test]
