@@ -1219,6 +1219,12 @@ pub(crate) fn update_snapshot_summary_by_filtered_stats(
         stats.removed_delete_files.into(),
         true,
     );
+    // Only equality delete files can be removed, so the counts coincide.
+    subtract_from_summary(
+        "removed-equality-delete-files",
+        stats.removed_delete_files.into(),
+        true,
+    );
     subtract_from_summary(
         "total-equality-deletes",
         stats.removed_equality_deletes,
@@ -1655,6 +1661,12 @@ mod tests {
         );
         assert_eq!(
             summary.get("removed-delete-files").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            summary
+                .get("removed-equality-delete-files")
+                .map(String::as_str),
             Some("1")
         );
         assert_eq!(
