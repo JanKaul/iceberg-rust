@@ -133,7 +133,8 @@ fn convert_value_to_scalar_value(value: Value, field_type: &Type) -> Result<Scal
             Some(ts),
             Some("UTC".into()),
         )),
-        Value::String(s) => Ok(ScalarValue::Utf8(Some(s))),
+        // Strings are Utf8View in the Arrow schema of the table, and statistics must match it
+        Value::String(s) => Ok(ScalarValue::Utf8View(Some(s))),
         Value::UUID(u) => Ok(ScalarValue::FixedSizeBinary(
             16,
             Some(u.into_bytes().into()),
@@ -252,6 +253,17 @@ mod tests {
             .unwrap(),
             ScalarValue::Float64(Some(1.25))
         );
+    }
+
+    // DataFusion trusts column statistics to have the column's type, so a bound must have the type
+    // that the table's Arrow schema gives the column (String is Utf8View there).
+    #[test]
+    fn string_bound_has_scan_schema_type() {
+        let field_type = Type::Primitive(PrimitiveType::String);
+        let arrow_type: datafusion::arrow::datatypes::DataType = (&field_type).try_into().unwrap();
+        let scalar =
+            convert_value_to_scalar_value(Value::String("a".to_string()), &field_type).unwrap();
+        assert_eq!(scalar.data_type(), arrow_type);
     }
 
     #[test]
