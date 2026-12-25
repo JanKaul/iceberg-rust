@@ -20,7 +20,10 @@ use iceberg_rust::{
     },
     error::Error as IcebergError,
     materialized_view::MaterializedView,
-    object_store::{store::IcebergStore, Bucket, ObjectStoreBuilder},
+    object_store::{
+        store::{latest_metadata_from_version_hint, IcebergStore},
+        Bucket, ObjectStoreBuilder,
+    },
     spec::{
         materialized_view_metadata::MaterializedViewMetadata,
         table_metadata::{new_metadata_location, TableMetadata},
@@ -600,6 +603,11 @@ impl FileCatalog {
         let object_store = self.object_store.build(bucket)?;
 
         let path = self.tabular_path(&identifier.namespace()[0], identifier.name()) + "/metadata";
+        if let Some(latest) =
+            latest_metadata_from_version_hint(object_store.as_ref(), &strip_prefix(&path)).await
+        {
+            return Ok(latest);
+        }
         let mut files: Vec<String> = object_store
             .list(Some(&strip_prefix(&path).into()))
             .map_ok(|x| x.location.to_string())
@@ -1094,6 +1102,93 @@ pub mod tests {
                 .count(),
             1
         );
+    }
+
+    async fn catalog_with_files(files: &[&str], hint: Option<&str>) -> FileCatalog {
+        let catalog = FileCatalog::new("/wh", ObjectStoreBuilder::memory())
+            .await
+            .unwrap();
+        let store = catalog.default_object_store(Bucket::from_path("/wh").unwrap());
+        for f in files {
+            let path = format!("wh/ns/tbl/metadata/{f}");
+            store.put(&path.as_str().into(), "{}".into()).await.unwrap();
+        }
+        if let Some(hint) = hint {
+            let path = "wh/ns/tbl/metadata/version-hint.text";
+            store
+                .put(&path.into(), hint.to_string().into())
+                .await
+                .unwrap();
+        }
+        catalog
+    }
+
+    async fn latest(catalog: &FileCatalog) -> String {
+        catalog
+            .metadata_location(&iceberg_rust::catalog::identifier::Identifier::new(
+                &["ns".to_string()],
+                "tbl",
+            ))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_version_hint_is_used_without_listing() {
+        // The gap makes the listing answer (v9) differ from the hint answer (v2).
+        let catalog = catalog_with_files(
+            &["v1.metadata.json", "v2.metadata.json", "v9.metadata.json"],
+            Some("2\n"),
+        )
+        .await;
+        assert_eq!(
+            latest(&catalog).await,
+            "wh/ns/tbl/metadata/v2.metadata.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stale_version_hint_probes_forward() {
+        let catalog = catalog_with_files(
+            &["v1.metadata.json", "v2.metadata.json", "v3.metadata.json"],
+            Some("1"),
+        )
+        .await;
+        assert_eq!(
+            latest(&catalog).await,
+            "wh/ns/tbl/metadata/v3.metadata.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_version_hint_compressed_file() {
+        let catalog =
+            catalog_with_files(&["v1.metadata.json", "v2.gz.metadata.json"], Some("2")).await;
+        assert_eq!(
+            latest(&catalog).await,
+            "wh/ns/tbl/metadata/v2.gz.metadata.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_missing_version_hint_falls_back_to_listing() {
+        let catalog = catalog_with_files(&["v1.metadata.json", "v4.metadata.json"], None).await;
+        assert_eq!(
+            latest(&catalog).await,
+            "wh/ns/tbl/metadata/v4.metadata.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unusable_version_hint_falls_back_to_listing() {
+        for hint in ["7", "00002-a992f3e7-7f29-497a-976f-3456cf41ee20"] {
+            let catalog =
+                catalog_with_files(&["v1.metadata.json", "v4.metadata.json"], Some(hint)).await;
+            assert_eq!(
+                latest(&catalog).await,
+                "wh/ns/tbl/metadata/v4.metadata.json"
+            );
+        }
     }
 
     #[tokio::test]
