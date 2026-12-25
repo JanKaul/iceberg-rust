@@ -5,7 +5,9 @@ use iceberg_rust_spec::{
     tabular::{TabularMetadata, TabularMetadataRef},
     util::strip_prefix,
 };
-use object_store::{Attributes, ObjectStore, ObjectStoreExt, PutOptions, TagSet};
+use object_store::{
+    path::Path as ObjectPath, Attributes, ObjectStore, ObjectStoreExt, PutOptions, TagSet,
+};
 
 use crate::error::Error;
 use flate2::read::GzDecoder;
@@ -75,6 +77,46 @@ impl<T: ObjectStore> IcebergStore for T {
 
         Ok(())
     }
+}
+
+/// Resolve the latest `v{N}.metadata.json` from `version-hint.text` without listing the directory:
+/// read the hint, then probe N+1, N+2, ... in case it is stale. Returns `None` (so that the caller
+/// falls back to listing) if the hint is missing, not a plain version number, or points nowhere.
+pub async fn latest_metadata_from_version_hint(
+    object_store: &dyn ObjectStore,
+    metadata_dir: &str,
+) -> Option<String> {
+    let dir = ObjectPath::from(metadata_dir);
+    let hint = object_store
+        .get(&dir.clone().join("version-hint.text"))
+        .await
+        .ok()?;
+    let hint = String::from_utf8(hint.bytes().await.ok()?.to_vec()).ok()?;
+    let mut version: usize = hint.trim().parse().ok()?;
+
+    let mut latest = existing_metadata_file(object_store, &dir, version).await?;
+    while let Some(next) = existing_metadata_file(object_store, &dir, version + 1).await {
+        version += 1;
+        latest = next;
+    }
+    Some(latest)
+}
+
+async fn existing_metadata_file(
+    object_store: &dyn ObjectStore,
+    dir: &ObjectPath,
+    version: usize,
+) -> Option<String> {
+    for name in [
+        format!("v{version}.metadata.json"),
+        format!("v{version}.gz.metadata.json"),
+    ] {
+        let path = dir.clone().join(name);
+        if object_store.head(&path).await.is_ok() {
+            return Some(path.to_string());
+        }
+    }
+    None
 }
 
 fn version_hint_path(original: &str) -> Option<String> {
