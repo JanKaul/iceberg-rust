@@ -375,9 +375,12 @@ impl<'schema, 'metadata> ManifestWriter<'schema, 'metadata> {
 
         for entry in manifest_reader {
             let mut entry = entry?;
-            if *entry.status() != Status::Deleted {
-                *entry.status_mut() = Status::Existing;
+            // A deleted entry belongs to the snapshot that removed the file only; carrying it into later
+            // snapshots makes readers such as Snowflake fail on a file that is no longer part of the table
+            if *entry.status() == Status::Deleted {
+                continue;
             }
+            *entry.status_mut() = Status::Existing;
             if entry.sequence_number().is_none() {
                 *entry.sequence_number_mut() = Some(manifest.sequence_number);
             }
@@ -406,6 +409,8 @@ impl<'schema, 'metadata> ManifestWriter<'schema, 'metadata> {
         // `add_file` call to repopulate them.
         manifest.added_files_count = Some(0);
         manifest.added_rows_count = Some(0);
+        manifest.deleted_files_count = Some(0);
+        manifest.deleted_rows_count = Some(0);
 
         Ok(ManifestWriter {
             manifest,

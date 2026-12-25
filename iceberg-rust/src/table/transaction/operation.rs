@@ -2914,10 +2914,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            statuses.get(old_path),
-            Some(&(Status::Deleted, Some(overwrite_snapshot_id)))
-        );
+        // The deleted entry belongs to the overwrite's snapshot only, later manifests don't carry it
+        assert_eq!(statuses.get(old_path), None);
 
         let mut live_files = crate::table::datafiles(store, &manifests, None, (None, None))
             .await
