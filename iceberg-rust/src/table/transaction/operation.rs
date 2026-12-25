@@ -1,6 +1,6 @@
 /*!
  * Defines the different [Operation]s on a [Table].
-*/
+ */
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -75,6 +75,8 @@ pub enum Operation {
     UpdateProperties(Vec<(String, String)>),
     /// Set Ref
     SetSnapshotRef((String, SnapshotReference)),
+    /// Remove a branch or tag; a no-op if it doesn't exist
+    RemoveSnapshotRef(String),
     /// Declare a sort order and make it the default
     ReplaceSortOrder(SortOrder),
     // /// Update the table location
@@ -645,8 +647,16 @@ impl Operation {
                     "Executing Overwrite operation: branch={:?}, data_files={}, files_to_overwrite={:?}, additional_summary={:?}",
                     branch, data_files.len(), files_to_overwrite, additional_summary
                 );
+                // A branch that doesn't exist yet is forked from main by this commit.
+                let branch_exists = branch
+                    .as_deref()
+                    .is_none_or(|b| table_metadata.refs.contains_key(b));
                 let old_snapshot = table_metadata
-                    .current_snapshot(branch.as_deref())?
+                    .current_snapshot(if branch_exists {
+                        branch.as_deref()
+                    } else {
+                        None
+                    })?
                     .ok_or(Error::InvalidFormat("Snapshot to overwrite".to_owned()))?;
 
                 let manifest_list_schema = match table_metadata.format_version {
@@ -812,7 +822,7 @@ impl Operation {
                 Ok((
                     Some(TableRequirement::AssertRefSnapshotId {
                         r#ref: branch.clone().unwrap_or("main".to_owned()),
-                        snapshot_id: Some(*old_snapshot.snapshot_id()),
+                        snapshot_id: branch_exists.then(|| *old_snapshot.snapshot_id()),
                     }),
                     vec![
                         TableUpdate::AddSnapshot { snapshot },
@@ -837,6 +847,19 @@ impl Operation {
                         updates: HashMap::from_iter(entries),
                     }],
                 ))
+            }
+            Operation::RemoveSnapshotRef(name) => {
+                debug!("Executing RemoveSnapshotRef operation: name={}", name);
+                match table_metadata.refs.get(&name) {
+                    Some(existing) => Ok((
+                        Some(TableRequirement::AssertRefSnapshotId {
+                            r#ref: name.clone(),
+                            snapshot_id: Some(existing.snapshot_id),
+                        }),
+                        vec![TableUpdate::RemoveSnapshotRef { ref_name: name }],
+                    )),
+                    None => Ok((None, Vec::new())),
+                }
             }
             Operation::SetSnapshotRef((key, value)) => {
                 debug!(
@@ -1566,6 +1589,109 @@ mod tests {
             .with_upper_bounds(None)
             .build()
             .unwrap()
+    }
+
+    // A staging branch is forked from main by its first overwrite, main stays where it is until the
+    // branch is promoted, and removing the branch afterwards leaves main with the promoted head.
+    #[tokio::test]
+    async fn overwrite_forks_a_new_branch_from_main_and_the_branch_can_be_removed() {
+        let mut metadata = sample_metadata(&[], None, &[]);
+        let store = Arc::new(InMemory::new());
+        let old_path = "s3://tests/table/data/a.parquet";
+        let append = Operation::Append {
+            branch: None,
+            data_files: vec![data_file(old_path, 1)],
+            delete_files: Vec::new(),
+            additional_summary: None,
+        };
+        let (_, updates) = append.execute(&metadata, store.clone()).await.unwrap();
+        crate::catalog::commit::apply_table_updates(&mut metadata, updates).unwrap();
+        let main_head = *metadata
+            .current_snapshot(None)
+            .unwrap()
+            .unwrap()
+            .snapshot_id();
+        let manifest_list = store
+            .get(
+                &strip_prefix(
+                    metadata
+                        .current_snapshot(None)
+                        .unwrap()
+                        .unwrap()
+                        .manifest_list(),
+                )
+                .into(),
+            )
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let manifest = ManifestListReader::new(&manifest_list[..], &metadata)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        let overwrite = Operation::Overwrite {
+            branch: Some("staging".to_string()),
+            data_files: vec![data_file("s3://tests/table/data/b.parquet", 1)],
+            files_to_overwrite: HashMap::from([(
+                manifest.manifest_path,
+                vec![old_path.to_string()],
+            )]),
+            additional_summary: None,
+        };
+        let (requirement, updates) = overwrite.execute(&metadata, store.clone()).await.unwrap();
+        assert!(matches!(
+            requirement,
+            Some(TableRequirement::AssertRefSnapshotId { r#ref, snapshot_id: None }) if r#ref == "staging"
+        ));
+        crate::catalog::commit::apply_table_updates(&mut metadata, updates).unwrap();
+        let branch_head = metadata.current_snapshot(Some("staging")).unwrap().unwrap();
+        assert_eq!(*branch_head.parent_snapshot_id(), Some(main_head));
+        assert_eq!(
+            *metadata
+                .current_snapshot(None)
+                .unwrap()
+                .unwrap()
+                .snapshot_id(),
+            main_head
+        );
+
+        // Removing the branch drops the ref only; a missing ref is a no-op
+        let (requirement, updates) = Operation::RemoveSnapshotRef("staging".to_string())
+            .execute(&metadata, store.clone())
+            .await
+            .unwrap();
+        assert!(requirement.is_some());
+        crate::catalog::commit::apply_table_updates(&mut metadata, updates).unwrap();
+        assert!(!metadata.refs.contains_key("staging"));
+        let (requirement, updates) = Operation::RemoveSnapshotRef("staging".to_string())
+            .execute(&metadata, store)
+            .await
+            .unwrap();
+        assert!(requirement.is_none() && updates.is_empty());
+    }
+
+    // The first commit of a table can go to a branch, which leaves main without a snapshot.
+    #[tokio::test]
+    async fn main_can_be_unborn_while_a_branch_has_snapshots() {
+        let mut metadata = sample_metadata(&[], None, &[]);
+        let store = Arc::new(InMemory::new());
+        let append = Operation::Append {
+            branch: Some("staging".to_string()),
+            data_files: vec![data_file("s3://tests/table/data/a.parquet", 1)],
+            delete_files: Vec::new(),
+            additional_summary: None,
+        };
+        let (_, updates) = append.execute(&metadata, store).await.unwrap();
+        crate::catalog::commit::apply_table_updates(&mut metadata, updates).unwrap();
+        assert!(metadata
+            .current_snapshot(Some("staging"))
+            .unwrap()
+            .is_some());
+        assert!(metadata.current_snapshot(None).unwrap().is_none());
     }
 
     #[tokio::test]
