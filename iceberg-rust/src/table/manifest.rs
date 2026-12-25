@@ -170,6 +170,8 @@ pub(crate) struct FilteredManifestStats {
     pub removed_data_files: i32,
     pub removed_records: i64,
     pub removed_file_size_bytes: i64,
+    pub removed_delete_files: i32,
+    pub removed_equality_deletes: i64,
 }
 
 impl FilteredManifestStats {
@@ -177,6 +179,8 @@ impl FilteredManifestStats {
         self.removed_file_size_bytes += stats.removed_file_size_bytes;
         self.removed_records += stats.removed_records;
         self.removed_data_files += stats.removed_data_files;
+        self.removed_delete_files += stats.removed_delete_files;
+        self.removed_equality_deletes += stats.removed_equality_deletes;
     }
 }
 
@@ -548,15 +552,24 @@ impl<'schema, 'metadata> ManifestWriter<'schema, 'metadata> {
             }
 
             if filter.contains(entry.data_file().file_path()) {
-                if *entry.data_file().content() != Content::Data {
-                    return Err(Error::InvalidFormat(
-                        "overwrite can only remove data files".to_string(),
-                    ));
-                }
                 unmatched_files.remove(entry.data_file().file_path());
-                filtered_stats.removed_records += entry.data_file().record_count();
-                filtered_stats.removed_file_size_bytes += entry.data_file().file_size_in_bytes();
-                filtered_stats.removed_data_files += 1;
+                match entry.data_file().content() {
+                    Content::Data => {
+                        filtered_stats.removed_records += entry.data_file().record_count();
+                        filtered_stats.removed_file_size_bytes +=
+                            entry.data_file().file_size_in_bytes();
+                        filtered_stats.removed_data_files += 1;
+                    }
+                    Content::EqualityDeletes => {
+                        filtered_stats.removed_delete_files += 1;
+                        filtered_stats.removed_equality_deletes += entry.data_file().record_count();
+                    }
+                    Content::PositionDeletes => {
+                        return Err(Error::InvalidFormat(
+                            "overwrite cannot remove position delete files".to_string(),
+                        ));
+                    }
+                }
                 *entry.status_mut() = Status::Deleted;
                 *entry.snapshot_id_mut() = Some(snapshot_id);
                 writer.append_ser(entry)?;
