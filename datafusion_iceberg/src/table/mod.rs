@@ -247,6 +247,14 @@ pub struct DataFusionTableConfig {
     /// With this option, an additional "__manifest_file_path" column is added to the output of the
     /// TableProvider that contains the path of the manifest-file for the data-file the row originates from.
     enable_manifest_file_path_column: bool,
+    /// When set, data files whose (prefix-stripped) path is not in the set are skipped.
+    /// Delete files are always kept, so the remaining data files see all applicable deletes.
+    #[builder(default)]
+    restrict_data_files: Option<Arc<HashSet<String>>>,
+    /// Scan the files of this snapshot (e.g. a branch head) while keeping the current schema,
+    /// unlike a time-travel `end` snapshot, which also selects that snapshot's schema.
+    #[builder(default)]
+    scan_snapshot: Option<i64>,
 }
 
 impl DataFusionTable {
@@ -530,12 +538,30 @@ async fn table_scan(
         .map(|x| x.enable_manifest_file_path_column)
         .unwrap_or_default();
 
+    let restrict_data_files = config.and_then(|x| x.restrict_data_files.clone());
+    // Which snapshot's files are scanned; the schema and partitioning stay the current ones.
+    let files_range = (
+        snapshot_range.0,
+        config.and_then(|x| x.scan_snapshot).or(snapshot_range.1),
+    );
+
+    // Applied to the listed entries, before pruning and statistics, so both only see these files.
+    let restrict = move |mut files: Vec<(String, ManifestEntry)>| {
+        if let Some(allowed) = &restrict_data_files {
+            files.retain(|(_, entry)| {
+                *entry.data_file().content() != Content::Data
+                    || allowed.contains(&util::strip_prefix(entry.data_file().file_path()))
+            });
+        }
+        files
+    };
+
     let partition_fields = &snapshot_range
         .1
         .and_then(|snapshot_id| table.metadata().partition_fields(snapshot_id).ok())
         .unwrap_or_else(|| table.metadata().current_partition_fields().unwrap());
 
-    let sequence_number_range = [snapshot_range.0, snapshot_range.1]
+    let sequence_number_range = [files_range.0, files_range.1]
         .iter()
         .map(|x| x.and_then(|y| table.metadata().sequence_number(y)))
         .collect_tuple::<(Option<i64>, Option<i64>)>()
@@ -645,7 +671,7 @@ async fn table_scan(
         );
 
         let manifests = table
-            .manifests(snapshot_range.0, snapshot_range.1)
+            .manifests(files_range.0, files_range.1)
             .await
             .map_err(DataFusionIcebergError::from)?;
 
@@ -683,6 +709,7 @@ async fn table_scan(
                     .await
                     .map_err(DataFusionIcebergError::from)?
             };
+        let data_files = restrict(data_files);
 
         let pruning_predicate = PruningPredicateBuilder::new()
             .with_file_schema(arrow_schema.clone())
@@ -707,7 +734,7 @@ async fn table_scan(
         (itertools::Either::Left(iter), statistics)
     } else {
         let manifests = table
-            .manifests(snapshot_range.0, snapshot_range.1)
+            .manifests(files_range.0, files_range.1)
             .await
             .map_err(DataFusionIcebergError::from)?;
         let data_files: Vec<_> = table
@@ -717,6 +744,8 @@ async fn table_scan(
             .try_collect()
             .await
             .map_err(DataFusionIcebergError::from)?;
+
+        let data_files = restrict(data_files);
 
         let mut statistics = statistics_from_datafiles(&schema, &data_files);
         // Add placeholder statistics for partition/metadata columns
@@ -3582,5 +3611,112 @@ mod tests {
             fake_object_store_url("s3://a/table-2Fpath"),
             fake_object_store_url("s3://a/table/path"),
         );
+    }
+
+    // `scan_snapshot` scans an older snapshot's files and `restrict_data_files` keeps only the
+    // listed data files; both leave the table schema alone.
+    #[tokio::test]
+    async fn test_scan_snapshot_and_restrict_data_files() {
+        let catalog: Arc<dyn Catalog> = Arc::new(
+            SqlCatalog::new("sqlite://", "test", ObjectStoreBuilder::memory())
+                .await
+                .unwrap(),
+        );
+        let schema = Schema::builder()
+            .with_struct_field(StructField {
+                id: 1,
+                name: "id".to_string(),
+                required: true,
+                field_type: Type::Primitive(PrimitiveType::Long),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            })
+            .build()
+            .unwrap();
+        let table = Table::builder()
+            .with_name("t")
+            .with_location("/test/t")
+            .with_schema(schema)
+            .build(&["test".to_owned()], catalog)
+            .await
+            .unwrap();
+        let provider = |config: crate::table::DataFusionTableConfigBuilder, table: Table| {
+            Arc::new(DataFusionTable::new_with_config(
+                Tabular::Table(table),
+                None,
+                None,
+                None,
+                Some(config.build().unwrap()),
+            ))
+        };
+        let with_paths = || {
+            let mut b = crate::table::DataFusionTableConfigBuilder::default();
+            b.enable_data_file_path_column(true)
+                .enable_manifest_file_path_column(false);
+            b
+        };
+
+        let live = provider(with_paths(), table);
+        let current = || {
+            let Tabular::Table(t) = live.tabular.read().unwrap().clone() else {
+                unreachable!()
+            };
+            t
+        };
+        let ctx = SessionContext::new();
+        ctx.register_table("t", live.clone()).unwrap();
+        ctx.sql("INSERT INTO t (id) VALUES (1), (2)")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let first_snapshot = *current()
+            .metadata()
+            .current_snapshot(None)
+            .unwrap()
+            .unwrap()
+            .snapshot_id();
+        ctx.sql("INSERT INTO t (id) VALUES (3)")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let table = current();
+
+        let count = |config: crate::table::DataFusionTableConfigBuilder, table: Table| async move {
+            let ctx = SessionContext::new();
+            ctx.register_table("t", provider(config, table)).unwrap();
+            ctx.sql("select id from t")
+                .await
+                .unwrap()
+                .count()
+                .await
+                .unwrap()
+        };
+        assert_eq!(count(with_paths(), table.clone()).await, 3);
+
+        let mut config = with_paths();
+        config.scan_snapshot(Some(first_snapshot));
+        assert_eq!(count(config, table.clone()).await, 2);
+
+        // Keep only the file written by the first insert
+        let batches = ctx
+            .sql("select distinct __data_file_path from t where id = 1")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let first_file =
+            datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0)
+                .unwrap();
+        let mut config = with_paths();
+        config.restrict_data_files(Some(Arc::new(std::collections::HashSet::from([
+            iceberg_rust::spec::util::strip_prefix(&first_file),
+        ]))));
+        assert_eq!(count(config, table).await, 2);
     }
 }
