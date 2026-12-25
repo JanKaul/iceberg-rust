@@ -10,7 +10,7 @@
  * and not the final data files.
  *
  * For the second level the trait PruningStatistics is implemented for the Manifest
-*/
+ */
 
 use std::{any::Any, sync::Arc};
 
@@ -234,12 +234,42 @@ impl PruningStatistics for PruneDataFiles<'_, '_> {
             );
         ScalarValue::iter_to_array(null_counts.map(ScalarValue::Int64)).ok()
     }
+    /// Per file: `false` if no value of the set falls within its lower/upper bounds (a binary search
+    /// over the sorted values), `true` if the file holds a single value and it is in the set, and
+    /// unknown otherwise. This is what `col IN (...)` / `col NOT IN (...)` pruning expects.
     fn contained(
         &self,
-        _column: &Column,
-        _values: &std::collections::HashSet<ScalarValue>,
+        column: &Column,
+        values: &std::collections::HashSet<ScalarValue>,
     ) -> Option<datafusion::arrow::array::BooleanArray> {
-        None
+        use std::cmp::Ordering;
+        let (mins, maxs) = (self.min_values(column)?, self.max_values(column)?);
+        let mut sorted: Vec<&ScalarValue> = values.iter().filter(|v| !v.is_null()).collect();
+        if sorted.iter().any(|v| v.data_type() != *mins.data_type()) {
+            return None;
+        }
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        let result: datafusion::arrow::array::BooleanArray = (0..mins.len())
+            .map(|i| {
+                let (Ok(lo), Ok(hi)) = (
+                    ScalarValue::try_from_array(&mins, i),
+                    ScalarValue::try_from_array(&maxs, i),
+                ) else {
+                    return None;
+                };
+                if lo.is_null() || hi.is_null() {
+                    return None;
+                }
+                let first = sorted.partition_point(|v| v.partial_cmp(&&lo) == Some(Ordering::Less));
+                match sorted.get(first) {
+                    Some(v) if v.partial_cmp(&&hi) != Some(Ordering::Greater) => {
+                        (lo == hi && **v == lo).then_some(true)
+                    }
+                    _ => Some(false),
+                }
+            })
+            .collect();
+        Some(result)
     }
 
     fn row_counts(&self) -> Option<ArrayRef> {
@@ -675,6 +705,89 @@ mod tests {
         assert_eq!(min_values.len(), 2);
         assert_eq!(min_values.value(0), -42);
         assert!(min_values.is_null(1));
+    }
+
+    #[test]
+    fn prune_data_files_contained_uses_bounds() {
+        let schema = Schema::from_struct_type(
+            StructType::new(vec![StructField::new(
+                1,
+                "id",
+                true,
+                Type::Primitive(PrimitiveType::Long),
+                None,
+            )]),
+            1,
+            None,
+        );
+        let arrow_schema = ArrowSchema::new(vec![Field::new("id", DataType::Int64, true)]);
+        let entry = |lo: i64, hi: i64| {
+            let file = DataFile::builder()
+                .with_content(Content::Data)
+                .with_file_path("/data.parquet".into())
+                .with_file_format(FileFormat::Parquet)
+                .with_partition(Struct::from_iter(Vec::<(String, Option<Value>)>::new()))
+                .with_record_count(1)
+                .with_file_size_in_bytes(1)
+                .with_column_sizes(None)
+                .with_value_counts(None)
+                .with_null_value_counts(None)
+                .with_nan_value_counts(None)
+                .with_distinct_counts(None)
+                .with_lower_bounds(Some(std::collections::HashMap::from([(
+                    1,
+                    Value::LongInt(lo),
+                )])))
+                .with_upper_bounds(Some(std::collections::HashMap::from([(
+                    1,
+                    Value::LongInt(hi),
+                )])))
+                .build()
+                .unwrap();
+            ManifestEntry::builder()
+                .with_format_version(FormatVersion::V2)
+                .with_status(Status::Added)
+                .with_data_file(file)
+                .build()
+                .unwrap()
+        };
+        let files = vec![
+            ("a".into(), entry(0, 9)),
+            ("b".into(), entry(10, 19)),
+            ("c".into(), entry(20, 29)),
+            ("d".into(), entry(30, 39)),
+        ];
+        let pruning = PruneDataFiles::new(&schema, &arrow_schema, &files);
+        // Keys 5 and 25 fall in files a and c; the range [5, 25] alone would keep b as well.
+        let values = std::collections::HashSet::from([
+            ScalarValue::Int64(Some(5)),
+            ScalarValue::Int64(Some(25)),
+        ]);
+        let result = pruning
+            .contained(&Column::from_name("id"), &values)
+            .unwrap();
+        // `Some(false)` is a proof of absence; the rest is unknown.
+        assert_eq!(
+            result.iter().collect::<Vec<_>>(),
+            vec![None, Some(false), None, Some(false)]
+        );
+        // A single-valued file holding a set value is known to contain only set values.
+        let one = vec![("e".into(), entry(7, 7)), ("f".into(), entry(8, 8))];
+        let single = PruneDataFiles::new(&schema, &arrow_schema, &one)
+            .contained(
+                &Column::from_name("id"),
+                &std::collections::HashSet::from([ScalarValue::Int64(Some(7))]),
+            )
+            .unwrap();
+        assert_eq!(
+            single.iter().collect::<Vec<_>>(),
+            vec![Some(true), Some(false)]
+        );
+        // A type that doesn't match the column can't be reasoned about.
+        let wrong = std::collections::HashSet::from([ScalarValue::Int32(Some(5))]);
+        assert!(pruning
+            .contained(&Column::from_name("id"), &wrong)
+            .is_none());
     }
 
     /// Helper: invoke `DateTransform` directly with a transform name and scalar value.
