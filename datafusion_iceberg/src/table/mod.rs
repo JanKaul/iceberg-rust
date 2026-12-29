@@ -116,7 +116,8 @@ use iceberg_rust::{
     table::ManifestPath,
 };
 
-static DATA_FILE_PATH_COLUMN: &str = "__data_file_path";
+/// Name of the column that holds the data file path, added by `enable_data_file_path_column`.
+pub const DATA_FILE_PATH_COLUMN: &str = "__data_file_path";
 static MANIFEST_FILE_PATH_COLUMN: &str = "__manifest_file_path";
 /// Internal Parquet row-number virtual column, used by [`dv_exec::IcebergDvExec`]
 /// to look up each row's absolute file position in a deletion vector. Always
