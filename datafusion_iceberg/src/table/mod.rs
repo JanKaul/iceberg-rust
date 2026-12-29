@@ -3680,9 +3680,9 @@ mod tests {
         };
         // DataFusion only prunes by statistics up to `max_in_list_size` values (20 by default)
         assert_eq!(files_scanned(SessionContext::new()).await, 3);
-        let raised = SessionContext::new_with_config(
-            SessionConfig::new().set_usize("datafusion.execution.parquet.max_in_list_size", 100),
-        );
+        let mut config = SessionConfig::new();
+        config.options_mut().execution.parquet.max_in_list_size = 100;
+        let raised = SessionContext::new_with_config(config);
         assert_eq!(files_scanned(raised).await, 1);
     }
 
