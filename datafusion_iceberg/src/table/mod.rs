@@ -713,6 +713,7 @@ async fn table_scan(
 
         let pruning_predicate = PruningPredicateBuilder::new()
             .with_file_schema(arrow_schema.clone())
+            .with_max_in_list_size(session.config_options().execution.parquet.max_in_list_size)
             .try_build(physical_predicate)?;
         // After the first pruning stage the data_files are pruned again based on the pruning statistics in the manifest files.
         let files_to_prune =
@@ -3615,6 +3616,76 @@ mod tests {
 
     // `scan_snapshot` scans an older snapshot's files and `restrict_data_files` keeps only the
     // listed data files; both leave the table schema alone.
+    #[tokio::test]
+    async fn test_long_in_list_prunes_files_with_raised_cap() {
+        use datafusion::prelude::{col, lit, SessionConfig};
+
+        let catalog: Arc<dyn Catalog> = Arc::new(
+            SqlCatalog::new("sqlite://", "test", ObjectStoreBuilder::memory())
+                .await
+                .unwrap(),
+        );
+        let schema = Schema::builder()
+            .with_struct_field(StructField {
+                id: 1,
+                name: "id".to_string(),
+                required: true,
+                field_type: Type::Primitive(PrimitiveType::Long),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            })
+            .build()
+            .unwrap();
+        let table = Table::builder()
+            .with_name("t")
+            .with_location("/test/t")
+            .with_schema(schema)
+            .build(&["test".to_owned()], catalog)
+            .await
+            .unwrap();
+        let provider = Arc::new(DataFusionTable::from(table));
+        let ctx = SessionContext::new();
+        ctx.register_table("t", provider.clone()).unwrap();
+        for base in [0, 1000, 2000] {
+            ctx.sql(&format!(
+                "INSERT INTO t (id) VALUES ({base}), ({})",
+                base + 1
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        }
+
+        // Every key lies in the id range of the first file
+        let files_scanned = |ctx: SessionContext| {
+            let provider = provider.clone();
+            async move {
+                let keys = (0..30i64).map(lit).collect();
+                let plan = ctx
+                    .read_table(provider)
+                    .unwrap()
+                    .filter(col("id").in_list(keys, false))
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                let display = datafusion::physical_plan::displayable(plan.as_ref())
+                    .indent(true)
+                    .to_string();
+                display.matches(".parquet").count()
+            }
+        };
+        // DataFusion only prunes by statistics up to `max_in_list_size` values (20 by default)
+        assert_eq!(files_scanned(SessionContext::new()).await, 3);
+        let raised = SessionContext::new_with_config(
+            SessionConfig::new().set_usize("datafusion.execution.parquet.max_in_list_size", 100),
+        );
+        assert_eq!(files_scanned(raised).await, 1);
+    }
+
     #[tokio::test]
     async fn test_scan_snapshot_and_restrict_data_files() {
         let catalog: Arc<dyn Catalog> = Arc::new(
