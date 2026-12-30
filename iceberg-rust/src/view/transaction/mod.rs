@@ -1,6 +1,6 @@
 /*!
  * Defines the [Transaction] type for views to perform multiple view [Operation]s with ACID guarantees.
-*/
+ */
 
 pub mod operation;
 use iceberg_rust_spec::spec::{types::StructType, view_metadata::ViewRepresentation};

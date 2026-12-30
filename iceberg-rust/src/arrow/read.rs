@@ -1,6 +1,6 @@
 /*!
  * Functions to read arrow record batches from an iceberg table
-*/
+ */
 
 use std::{convert, ops::Range, sync::Arc};
 

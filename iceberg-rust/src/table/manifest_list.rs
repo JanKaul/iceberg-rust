@@ -1,6 +1,6 @@
 /*!
  * Helpers to deal with manifest lists and files
-*/
+ */
 
 use std::{
     collections::{HashMap, HashSet},

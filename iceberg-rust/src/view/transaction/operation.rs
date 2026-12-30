@@ -1,6 +1,6 @@
 /*!
  * Defines the different [Operation]s on a [View].
-*/
+ */
 
 use iceberg_rust_spec::{
     schema::Schema,

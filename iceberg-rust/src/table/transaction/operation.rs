@@ -1,6 +1,6 @@
 /*!
  * Defines the different [Operation]s on a [Table].
-*/
+ */
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -308,7 +308,7 @@ impl Operation {
                     "Executing Append operation: branch={:?}, data_files={}, delete_files={}, additional_summary={:?}",
                     branch, data_files.len(), delete_files.len(), additional_summary
                 );
-                let old_snapshot = table_metadata.current_snapshot(branch.as_deref())?;
+                let (old_snapshot, branch_exists) = branch_base(table_metadata, branch.as_deref())?;
 
                 let manifest_list_schema = match table_metadata.format_version {
                     FormatVersion::V1 => manifest_list_schema_v1(),
@@ -452,7 +452,9 @@ impl Operation {
                 Ok((
                     Some(TableRequirement::AssertRefSnapshotId {
                         r#ref: branch.clone().unwrap_or("main".to_owned()),
-                        snapshot_id: old_snapshot.map(|snapshot| *snapshot.snapshot_id()),
+                        snapshot_id: old_snapshot
+                            .filter(|_| branch_exists)
+                            .map(|snapshot| *snapshot.snapshot_id()),
                     }),
                     vec![
                         TableUpdate::AddSnapshot { snapshot },
@@ -1022,6 +1024,23 @@ impl Operation {
     }
 }
 
+/// The snapshot a write to `branch` builds on, and whether the branch exists. A branch that doesn't
+/// exist yet is forked from main by the commit, as in the Java implementation.
+fn branch_base<'a>(
+    table_metadata: &'a TableMetadata,
+    branch: Option<&str>,
+) -> Result<(Option<&'a Snapshot>, bool), Error> {
+    let exists = branch.is_none_or(|b| table_metadata.refs.contains_key(b));
+    let base = if exists {
+        table_metadata.current_snapshot(branch)?
+    } else if table_metadata.refs.contains_key("main") {
+        table_metadata.current_snapshot(None)?
+    } else {
+        None
+    };
+    Ok((base, exists))
+}
+
 pub fn bounding_partition_values<'a>(
     mut iter: impl Iterator<Item = &'a DataFile>,
     partition_column_names: &SmallVec<[&str; 4]>,
@@ -1566,6 +1585,66 @@ mod tests {
             .with_upper_bounds(None)
             .build()
             .unwrap()
+    }
+
+    // The first append to a branch that doesn't exist forks it from main, so it has main's files too.
+    #[tokio::test]
+    async fn append_forks_a_new_branch_from_main() {
+        let mut metadata = sample_metadata(&[], None, &[]);
+        let store = Arc::new(InMemory::new());
+        let append = |branch: Option<&str>, path: &str| Operation::Append {
+            branch: branch.map(str::to_string),
+            data_files: vec![data_file(path, 1)],
+            delete_files: Vec::new(),
+            additional_summary: None,
+        };
+        let (_, updates) = append(None, "s3://tests/table/data/a.parquet")
+            .execute(&metadata, store.clone())
+            .await
+            .unwrap();
+        crate::catalog::commit::apply_table_updates(&mut metadata, updates).unwrap();
+        let main_head = *metadata
+            .current_snapshot(None)
+            .unwrap()
+            .unwrap()
+            .snapshot_id();
+
+        let (requirement, updates) = append(Some("staging"), "s3://tests/table/data/b.parquet")
+            .execute(&metadata, store.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            requirement,
+            Some(TableRequirement::AssertRefSnapshotId { r#ref, snapshot_id: None }) if r#ref == "staging"
+        ));
+        crate::catalog::commit::apply_table_updates(&mut metadata, updates).unwrap();
+        let branch_head = metadata.current_snapshot(Some("staging")).unwrap().unwrap();
+        assert_eq!(*branch_head.parent_snapshot_id(), Some(main_head));
+        assert_eq!(
+            branch_head.summary().other.get("total-data-files"),
+            Some(&"2".to_string())
+        );
+        assert_eq!(
+            *metadata
+                .current_snapshot(None)
+                .unwrap()
+                .unwrap()
+                .snapshot_id(),
+            main_head
+        );
+
+        // Appending again asserts the branch head, as before
+        let (requirement, _) = append(Some("staging"), "s3://tests/table/data/c.parquet")
+            .execute(&metadata, store)
+            .await
+            .unwrap();
+        assert!(matches!(
+            requirement,
+            Some(TableRequirement::AssertRefSnapshotId {
+                snapshot_id: Some(_),
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
