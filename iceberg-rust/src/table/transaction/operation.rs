@@ -121,6 +121,8 @@ pub enum Operation {
         retain_ref_snapshots: bool,
         dry_run: bool,
     },
+    /// Remove specific snapshots from the table metadata
+    RemoveSnapshots { snapshot_ids: Vec<i64> },
     // /// Manage snapshots in the table
     // ManageSnapshots,
     // /// Read and write table data and metadata files
@@ -1018,6 +1020,31 @@ impl Operation {
                     }],
                 ))
             }
+            Operation::RemoveSnapshots { snapshot_ids } => {
+                debug!("Executing RemoveSnapshots operation");
+
+                let mut snapshot_ids: Vec<i64> = snapshot_ids
+                    .into_iter()
+                    .filter(|id| table_metadata.snapshots.contains_key(id))
+                    .collect();
+                snapshot_ids.sort_unstable();
+                snapshot_ids.dedup();
+
+                if let Some((name, _)) = table_metadata
+                    .refs
+                    .iter()
+                    .find(|(_, reference)| snapshot_ids.contains(&reference.snapshot_id))
+                {
+                    return Err(Error::InvalidFormat(format!(
+                        "Cannot remove a snapshot that is still referenced by `{name}`"
+                    )));
+                }
+                if snapshot_ids.is_empty() {
+                    return Ok((None, vec![]));
+                }
+
+                Ok((None, vec![TableUpdate::RemoveSnapshots { snapshot_ids }]))
+            }
         }
     }
 }
@@ -1421,6 +1448,54 @@ mod tests {
         };
         let store = Arc::new(InMemory::new());
         block_on(op.execute(metadata, store)).map(|(_, updates)| updates)
+    }
+
+    fn remove_snapshots(
+        metadata: &TableMetadata,
+        snapshot_ids: &[i64],
+    ) -> Result<Vec<TableUpdate>, Error> {
+        let op = Operation::RemoveSnapshots {
+            snapshot_ids: snapshot_ids.to_vec(),
+        };
+        block_on(op.execute(metadata, Arc::new(InMemory::new()))).map(|(_, updates)| updates)
+    }
+
+    #[test]
+    fn remove_snapshots_removes_the_unreferenced_ones_by_id() {
+        let metadata = sample_metadata(&[(1, 100), (2, 200), (3, 300)], Some(3), &[("main", 3)]);
+
+        let updates = remove_snapshots(&metadata, &[2, 1, 2, 99]).unwrap();
+        assert_eq!(collect_snapshot_ids(&updates), vec![1, 2]);
+
+        let mut applied = metadata.clone();
+        crate::catalog::commit::apply_table_updates(&mut applied, updates).unwrap();
+        assert_eq!(
+            applied.snapshots.keys().copied().collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn remove_snapshots_refuses_a_snapshot_that_a_ref_points_to() {
+        let metadata = sample_metadata(
+            &[(1, 100), (2, 200), (3, 300)],
+            Some(3),
+            &[("main", 3), ("staging", 2)],
+        );
+
+        assert!(remove_snapshots(&metadata, &[1, 2]).is_err());
+        assert!(remove_snapshots(&metadata, &[3]).is_err());
+        assert_eq!(
+            collect_snapshot_ids(&remove_snapshots(&metadata, &[1]).unwrap()),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn remove_snapshots_of_nothing_is_a_no_op() {
+        let metadata = sample_metadata(&[(1, 100)], Some(1), &[("main", 1)]);
+        assert!(remove_snapshots(&metadata, &[]).unwrap().is_empty());
+        assert!(remove_snapshots(&metadata, &[42]).unwrap().is_empty());
     }
 
     fn collect_snapshot_ids(updates: &[TableUpdate]) -> Vec<i64> {

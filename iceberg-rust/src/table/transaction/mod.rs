@@ -50,7 +50,8 @@ pub(crate) static UPDATE_PROPERTIES_INDEX: usize = 7;
 pub(crate) static SET_SNAPSHOT_REF_INDEX: usize = 8;
 pub(crate) static EXPIRE_SNAPSHOTS_INDEX: usize = 9;
 pub(crate) static REPLACE_SORT_ORDER_INDEX: usize = 10;
-pub(crate) static NUM_OPERATIONS: usize = 11;
+pub(crate) static REMOVE_SNAPSHOTS_INDEX: usize = 11;
+pub(crate) static NUM_OPERATIONS: usize = 12;
 
 /// A transaction that can perform multiple operations on a table atomically
 ///
@@ -492,6 +493,19 @@ impl<'table> TableTransaction<'table> {
             retain_ref_snapshots,
             dry_run,
         });
+        self
+    }
+
+    /// Removes snapshots by id from the table metadata; no files are deleted
+    ///
+    /// Runs after the other operations of the transaction, so snapshots it leaves unreferenced can be
+    /// removed in the same commit. Unknown ids are ignored; a snapshot that a branch or tag points to
+    /// is an error. Calling it again replaces the ids.
+    ///
+    /// # Arguments
+    /// * `snapshot_ids` - The ids of the snapshots to remove
+    pub fn remove_snapshots(mut self, snapshot_ids: Vec<i64>) -> Self {
+        self.operations[REMOVE_SNAPSHOTS_INDEX] = Some(Operation::RemoveSnapshots { snapshot_ids });
         self
     }
 
