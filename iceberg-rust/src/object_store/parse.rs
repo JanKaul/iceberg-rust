@@ -1,5 +1,5 @@
 /*! Utils for converting standard Iceberg config formats to equivalent `object_store` options
-*/
+ */
 
 use crate::error::Error;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};

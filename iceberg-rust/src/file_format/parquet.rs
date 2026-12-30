@@ -1,6 +1,6 @@
 /*!
  * Helpers for parquet files
-*/
+ */
 
 use std::{
     collections::{hash_map::Entry, HashMap},

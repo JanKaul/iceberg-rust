@@ -1,6 +1,6 @@
 /*!
  * Defines the [Transaction] type for materialized views to perform multiple [Operation]s with ACID guarantees.
-*/
+ */
 
 use std::collections::HashMap;
 

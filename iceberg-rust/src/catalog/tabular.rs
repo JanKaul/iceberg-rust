@@ -1,6 +1,6 @@
 /*!
  * Provides the [Relation] enum to refer to any queriable entity like a table or a view
-*/
+ */
 
 use std::sync::Arc;
 
