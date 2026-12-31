@@ -45,16 +45,22 @@ use std::{fmt::Write, thread::available_parallelism};
 use tokio::task::JoinSet;
 use tracing::instrument;
 
-use arrow::{datatypes::Schema as ArrowSchema, error::ArrowError, record_batch::RecordBatch};
+use arrow::{
+    array::{Int64Array, StringArray},
+    datatypes::{DataType, Field, Schema as ArrowSchema},
+    error::ArrowError,
+    record_batch::RecordBatch,
+};
 use futures::Stream;
 use iceberg_rust_spec::{
+    arrow::schema::PARQUET_FIELD_ID_META_KEY,
     partition::BoundPartitionField,
     spec::{
-        manifest::DataFile,
+        manifest::{AvroMap, Content, DataFile, FileFormat},
         partition::Transform,
         schema::Schema,
         sort::{NullOrder, SortDirection, SortOrder},
-        values::Value,
+        values::{Struct, Value},
     },
     table_metadata::{
         self, WRITE_DATA_PATH, WRITE_METADATA_METRICS_DISTINCT_COUNTS_ENABLED,
@@ -228,6 +234,122 @@ pub async fn write_equality_deletes_parquet_partitioned(
         InputOrdering::Unspecified,
     )
     .await
+}
+
+/// Field id the spec reserves for the `file_path` column of position delete files.
+pub const POSITION_DELETE_FILE_PATH_FIELD_ID: i32 = i32::MAX - 101;
+/// Field id the spec reserves for the `pos` column of position delete files.
+pub const POSITION_DELETE_POS_FIELD_ID: i32 = i32::MAX - 102;
+
+/// Writes the given rows as one Iceberg v2 position delete file.
+///
+/// # Arguments
+/// * `table` - The table the data files belong to
+/// * `partition` - The partition of the data files, which all deletes must share
+/// * `deletes` - Pairs of the full path of a data file, as in its manifest entry, and the position
+///   of a row in it. They are sorted and deduplicated, as the spec asks for.
+///
+/// # Returns
+/// The data file of the written delete file, or `None` if there are no deletes.
+#[instrument(skip(table, partition, deletes), fields(table_name = %table.identifier().name(), deletes = deletes.len()))]
+pub async fn write_position_deletes_parquet(
+    table: &Table,
+    partition: Struct,
+    mut deletes: Vec<(String, i64)>,
+) -> Result<Option<DataFile>, ArrowError> {
+    deletes.sort_unstable();
+    deletes.dedup();
+    let (Some((first_path, _)), Some((last_path, _))) = (deletes.first(), deletes.last()) else {
+        return Ok(None);
+    };
+    let (first_path, last_path) = (first_path.clone(), last_path.clone());
+    let positions = deletes.iter().map(|(_, pos)| *pos);
+    let (min_pos, max_pos) = (positions.clone().min().unwrap(), positions.max().unwrap());
+
+    let metadata = table.metadata();
+    let object_store = table.object_store();
+    let data_location = &metadata
+        .properties
+        .get(WRITE_DATA_PATH)
+        .map(ToOwned::to_owned)
+        .unwrap_or(metadata.location.clone() + "/data/");
+    let bucket = Bucket::from_path(data_location)?;
+    let partition_path = metadata
+        .properties
+        .get(WRITE_OBJECT_STORAGE_ENABLED)
+        .is_some_and(|x| x == "true")
+        .then(String::new);
+
+    let field_id =
+        |id: i32| HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_owned(), id.to_string())]);
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("file_path", DataType::Utf8, false)
+            .with_metadata(field_id(POSITION_DELETE_FILE_PATH_FIELD_ID)),
+        Field::new("pos", DataType::Int64, false)
+            .with_metadata(field_id(POSITION_DELETE_POS_FIELD_ID)),
+    ]));
+    let batch = RecordBatch::try_new(
+        arrow_schema.clone(),
+        vec![
+            Arc::new(StringArray::from_iter_values(
+                deletes.iter().map(|(path, _)| path.as_str()),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                deletes.iter().map(|(_, pos)| *pos),
+            )),
+        ],
+    )?;
+
+    let (path, mut writer) = create_arrow_writer(
+        data_location,
+        partition_path,
+        &arrow_schema,
+        object_store.clone(),
+        &metadata.properties,
+        None,
+    )
+    .await?;
+    writer.write(&batch).await?;
+    writer.close().await?;
+    let size = object_store
+        .head(&path.as_str().into())
+        .await
+        .map_err(|err| ArrowError::from_external_error(err.into()))?
+        .size;
+
+    let count = deletes.len() as i64;
+    let counts = |n: i64| {
+        AvroMap(HashMap::from([
+            (POSITION_DELETE_FILE_PATH_FIELD_ID, n),
+            (POSITION_DELETE_POS_FIELD_ID, n),
+        ]))
+    };
+    DataFile::builder()
+        .with_content(Content::PositionDeletes)
+        .with_file_path(data_file_location(&bucket.to_string(), &path))
+        .with_file_format(FileFormat::Parquet)
+        .with_partition(partition)
+        .with_record_count(count)
+        .with_file_size_in_bytes(size as i64)
+        .with_column_sizes(None)
+        .with_value_counts(Some(counts(count)))
+        .with_null_value_counts(Some(counts(0)))
+        .with_nan_value_counts(None)
+        .with_distinct_counts(None)
+        .with_lower_bounds(Some(HashMap::from([
+            (
+                POSITION_DELETE_FILE_PATH_FIELD_ID,
+                Value::String(first_path),
+            ),
+            (POSITION_DELETE_POS_FIELD_ID, Value::LongInt(min_pos)),
+        ])))
+        .with_upper_bounds(Some(HashMap::from([
+            (POSITION_DELETE_FILE_PATH_FIELD_ID, Value::String(last_path)),
+            (POSITION_DELETE_POS_FIELD_ID, Value::LongInt(max_pos)),
+        ])))
+        .build()
+        .map(Some)
+        .map_err(|err| ArrowError::from_external_error(Box::new(err)))
 }
 
 #[instrument(skip(table, batches), fields(table_name = %table.identifier().name(), equality_ids = ?equality_ids))]
