@@ -59,6 +59,9 @@ pub(crate) struct IcebergDvExec {
     /// must be stripped from `IcebergDvExec`'s output (the user did not opt
     /// in to it via `DataFusionTableConfig::enable_data_file_path_column`).
     strip_path_col: bool,
+    /// Whether the row-number column is stripped from the output; it is kept when the user opted in
+    /// via `DataFusionTableConfig::enable_row_position_column`.
+    strip_row_number_col: bool,
     /// Sorted indices of the internal columns removed from the output: always
     /// the row-number column, plus the path column when `strip_path_col`.
     strip_indices: Vec<usize>,
@@ -74,6 +77,7 @@ impl IcebergDvExec {
         path_col_name: &str,
         row_number_col_name: &str,
         strip_path_col: bool,
+        strip_row_number_col: bool,
     ) -> Result<Self, DataFusionError> {
         let input_schema = input.schema();
         let resolve = |name: &str| {
@@ -86,9 +90,11 @@ impl IcebergDvExec {
         let path_col_idx = resolve(path_col_name)?;
         let row_number_col_idx = resolve(row_number_col_name)?;
 
-        // The row-number column is always internal; the path column is stripped
-        // only when it was force-injected.
-        let mut strip_indices = vec![row_number_col_idx];
+        // The row-number and path columns are stripped only when they were force-injected.
+        let mut strip_indices = Vec::new();
+        if strip_row_number_col {
+            strip_indices.push(row_number_col_idx);
+        }
         if strip_path_col {
             strip_indices.push(path_col_idx);
         }
@@ -137,6 +143,7 @@ impl IcebergDvExec {
             path_col_idx,
             row_number_col_idx,
             strip_path_col,
+            strip_row_number_col,
             strip_indices,
             output_schema,
             properties,
@@ -213,6 +220,7 @@ impl ExecutionPlan for IcebergDvExec {
             &path_col_name,
             &row_number_col_name,
             self.strip_path_col,
+            self.strip_row_number_col,
         )?))
     }
 
@@ -242,6 +250,7 @@ impl ExecutionPlan for IcebergDvExec {
             &path_col_name,
             &row_number_col_name,
             self.strip_path_col,
+            self.strip_row_number_col,
         )?)))
     }
 
@@ -339,8 +348,6 @@ impl DvFilterStream {
     }
 
     fn finalize(&self, batch: RecordBatch) -> Result<RecordBatch, DataFusionError> {
-        // The row-number column is always internal, so there is always at least
-        // one column to strip.
         let keep_cols: Vec<usize> = (0..batch.num_columns())
             .filter(|i| !self.strip_indices.contains(i))
             .collect();
@@ -560,6 +567,7 @@ mod tests {
                 PATH_COL,
                 ROW_NUMBER_COL,
                 /* strip_path_col */ true,
+                /* strip_row_number_col */ true,
             )
             .unwrap(),
         );
@@ -587,7 +595,8 @@ mod tests {
             &[5, 6, 1000, 1001],
         )]);
         let exec = Arc::new(
-            IcebergDvExec::try_new(input, Arc::new(dvs), PATH_COL, ROW_NUMBER_COL, true).unwrap(),
+            IcebergDvExec::try_new(input, Arc::new(dvs), PATH_COL, ROW_NUMBER_COL, true, true)
+                .unwrap(),
         );
         let out = run(exec).await;
         // Positions 6 and 1000 are deleted → drop values 11 and 12.
@@ -606,7 +615,8 @@ mod tests {
         let b2 = make_batch(&[200, 201], "/data/a.parquet", &[6, 1000]);
         let input = MockBatches::new(vec![b1, b2]);
         let exec = Arc::new(
-            IcebergDvExec::try_new(input, Arc::new(dvs), PATH_COL, ROW_NUMBER_COL, true).unwrap(),
+            IcebergDvExec::try_new(input, Arc::new(dvs), PATH_COL, ROW_NUMBER_COL, true, true)
+                .unwrap(),
         );
         let out = run(exec).await;
         // b1: position 5 deleted → drop 101, keep 100.
@@ -630,7 +640,8 @@ mod tests {
         ]);
         let input = MockBatches::new(vec![batch]);
         let exec = Arc::new(
-            IcebergDvExec::try_new(input, Arc::new(dvs), PATH_COL, ROW_NUMBER_COL, true).unwrap(),
+            IcebergDvExec::try_new(input, Arc::new(dvs), PATH_COL, ROW_NUMBER_COL, true, true)
+                .unwrap(),
         );
         let out = run(exec).await;
         // p1 positions 0 and 7 dropped (values 100, 102); p2 untouched.
@@ -643,7 +654,8 @@ mod tests {
         dvs.insert("/data/a.parquet".to_string(), dv_with(&[]));
         let input = MockBatches::new(vec![make_batch(&[1, 2, 3], "/data/a.parquet", &[0, 1, 2])]);
         let exec = Arc::new(
-            IcebergDvExec::try_new(input, Arc::new(dvs), PATH_COL, ROW_NUMBER_COL, false).unwrap(),
+            IcebergDvExec::try_new(input, Arc::new(dvs), PATH_COL, ROW_NUMBER_COL, false, true)
+                .unwrap(),
         );
         let out = run(exec).await;
         // Row-number column is always internal; the path column is kept.
@@ -651,5 +663,25 @@ mod tests {
         let schema = out[0].schema();
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         assert_eq!(names, vec!["v", PATH_COL]);
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_row_number_when_user_opted_in() {
+        let mut dvs = HashMap::new();
+        dvs.insert("/data/a.parquet".to_string(), dv_with(&[1]));
+        let input = MockBatches::new(vec![make_batch(&[1, 2, 3], "/data/a.parquet", &[0, 1, 2])]);
+        let exec = Arc::new(
+            IcebergDvExec::try_new(input, Arc::new(dvs), PATH_COL, ROW_NUMBER_COL, true, false)
+                .unwrap(),
+        );
+        let out = run(exec).await;
+        let schema = out[0].schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, vec!["v", ROW_NUMBER_COL]);
+        // The deleted position is gone, the others keep their absolute position
+        let positions = datafusion::arrow::array::AsArray::as_primitive::<
+            datafusion::arrow::datatypes::Int64Type,
+        >(out[0].column(1));
+        assert_eq!(positions.values().to_vec(), vec![0, 2]);
     }
 }

@@ -317,3 +317,139 @@ async fn applies_v2_position_deletes() {
         &batches
     );
 }
+
+#[tokio::test]
+async fn exposes_row_positions_for_position_deletes() {
+    use datafusion_iceberg::table::{DataFusionTable, DataFusionTableConfigBuilder};
+
+    let temp_dir = TempDir::new().unwrap();
+    let table_dir = format!("{}/test/items", temp_dir.path().display());
+    let object_store = ObjectStoreBuilder::Filesystem(Arc::new(LocalFileSystem::new()));
+    let catalog: Arc<dyn Catalog> = Arc::new(
+        SqlCatalog::new("sqlite://", "warehouse", object_store)
+            .await
+            .unwrap(),
+    );
+    catalog
+        .create_namespace(&Namespace::try_new(&["test".to_string()]).unwrap(), None)
+        .await
+        .unwrap();
+    let schema = Schema::builder()
+        .with_struct_field(StructField {
+            id: 1,
+            name: "id".to_string(),
+            required: true,
+            field_type: Type::Primitive(PrimitiveType::Long),
+            doc: None,
+            initial_default: None,
+            write_default: None,
+        })
+        .build()
+        .unwrap();
+    Table::builder()
+        .with_name("items")
+        .with_location(&table_dir)
+        .with_schema(schema)
+        .build(&["test".to_owned()], catalog.clone())
+        .await
+        .unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_catalog(
+        "warehouse",
+        Arc::new(IcebergCatalog::new(catalog.clone(), None).await.unwrap()),
+    );
+    run_query(
+        "INSERT INTO warehouse.test.items VALUES (10), (11), (12)",
+        &ctx,
+    )
+    .await;
+    run_query("INSERT INTO warehouse.test.items VALUES (20), (21)", &ctx).await;
+
+    let identifier = Identifier::new(&["test".to_string()], "items");
+    let Tabular::Table(mut table) = catalog.clone().load_tabular(&identifier).await.unwrap() else {
+        panic!("items should be an Iceberg table");
+    };
+    // The positions as (id, position) of the first data file, read through the provider
+    let positions = |table: Table, filter: &'static str| async move {
+        let config = DataFusionTableConfigBuilder::default()
+            .enable_data_file_path_column(true)
+            .enable_manifest_file_path_column(true)
+            .enable_row_position_column(true)
+            .build()
+            .unwrap();
+        let provider = Arc::new(DataFusionTable::new_with_config(
+            Tabular::Table(table),
+            None,
+            None,
+            None,
+            Some(config),
+        ));
+        let ctx = SessionContext::new();
+        ctx.register_table("t", provider).unwrap();
+        run_query(
+            &format!("SELECT id, __row_position FROM t {filter} ORDER BY id"),
+            &ctx,
+        )
+        .await
+    };
+    let all = positions(table.clone(), "").await;
+    assert_batches_eq!(
+        [
+            "+----+----------------+",
+            "| id | __row_position |",
+            "+----+----------------+",
+            "| 10 | 0              |",
+            "| 11 | 1              |",
+            "| 12 | 2              |",
+            "| 20 | 0              |",
+            "| 21 | 1              |",
+            "+----+----------------+",
+        ],
+        &all
+    );
+
+    let manifests = table.manifests(None, None).await.unwrap();
+    let entries = table
+        .datafiles(&manifests, None, (None, None))
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    // The file holding 10, 11 and 12 is the one with three rows
+    let (_, entry) = entries
+        .iter()
+        .find(|(_, e)| e.data_file().record_count() == &3)
+        .unwrap();
+    let delete_dir = format!("{table_dir}/data");
+    std::fs::create_dir_all(&delete_dir).unwrap();
+    let delete = write_position_delete_file(
+        &format!("{delete_dir}/position-delete.parquet"),
+        entry.data_file().file_path(),
+        entry.data_file().partition().clone(),
+        &[1],
+    );
+    table
+        .new_transaction(None)
+        .append_delete(vec![delete])
+        .commit()
+        .await
+        .unwrap();
+
+    // The deleted row is gone, the others keep their position in the file, also under a filter
+    let after = positions(table.clone(), "WHERE id >= 12").await;
+    assert_batches_eq!(
+        [
+            "+----+----------------+",
+            "| id | __row_position |",
+            "+----+----------------+",
+            "| 12 | 2              |",
+            "| 20 | 0              |",
+            "| 21 | 1              |",
+            "+----+----------------+",
+        ],
+        &after
+    );
+    let all = positions(table, "").await;
+    assert_eq!(all.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+}
