@@ -348,9 +348,12 @@ impl DvFilterStream {
         // pre-computed `output_schema` so consumers see the canonical fields
         // (preserving any metadata we set up in `try_new`).
         let projected = batch.project(&keep_cols)?;
-        Ok(RecordBatch::try_new(
+        // The row count is kept for when nothing is left, as for a `count(*)`
+        Ok(RecordBatch::try_new_with_options(
             self.output_schema.clone(),
             projected.columns().to_vec(),
+            &datafusion::arrow::record_batch::RecordBatchOptions::new()
+                .with_row_count(Some(projected.num_rows())),
         )?)
     }
 }
@@ -651,5 +654,19 @@ mod tests {
         let schema = out[0].schema();
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         assert_eq!(names, vec!["v", PATH_COL]);
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_the_row_count_when_every_column_is_stripped() {
+        let mut dvs = HashMap::new();
+        dvs.insert("/data/a.parquet".to_string(), dv_with(&[1]));
+        let batch = make_batch(&[1, 2, 3], "/data/a.parquet", &[0, 1, 2]);
+        let input = MockBatches::new(vec![batch.project(&[1, 2]).unwrap()]);
+        let exec = Arc::new(
+            IcebergDvExec::try_new(input, Arc::new(dvs), PATH_COL, ROW_NUMBER_COL, true).unwrap(),
+        );
+        let out = run(exec).await;
+        assert_eq!(out.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+        assert_eq!(out[0].num_columns(), 0);
     }
 }
