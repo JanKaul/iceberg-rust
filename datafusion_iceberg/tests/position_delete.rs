@@ -373,7 +373,7 @@ async fn exposes_row_positions_for_position_deletes() {
     let positions = |table: Table, filter: &'static str| async move {
         let config = DataFusionTableConfigBuilder::default()
             .enable_data_file_path_column(true)
-            .enable_manifest_file_path_column(true)
+            .enable_manifest_file_path_column(false)
             .enable_row_position_column(true)
             .build()
             .unwrap();

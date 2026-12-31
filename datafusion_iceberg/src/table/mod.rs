@@ -255,8 +255,8 @@ pub struct DataFusionTableConfig {
     enable_manifest_file_path_column: bool,
     /// With this option, an additional "__row_position" column is added to the output of the
     /// TableProvider that contains the position of the row in the data file it originates from,
-    /// as position delete files address rows. It requires the two path columns, and the table must
-    /// not have equality delete files. Rows removed by position deletes are not returned.
+    /// as position delete files address rows. It requires the data file path column, and the table
+    /// must not have equality delete files. Rows removed by position deletes are not returned.
     #[builder(default)]
     enable_row_position_column: bool,
 }
@@ -552,12 +552,8 @@ async fn table_scan(
     let enable_row_position_column = config
         .map(|x| x.enable_row_position_column)
         .unwrap_or_default();
-    if enable_row_position_column
-        && !(enable_data_file_path_column && enable_manifest_file_path_column)
-    {
-        return plan_err!(
-            "the row position column requires the data file path and manifest file path columns"
-        );
+    if enable_row_position_column && !enable_data_file_path_column {
+        return plan_err!("the row position column requires the data file path column");
     }
 
     let partition_fields = &snapshot_range
