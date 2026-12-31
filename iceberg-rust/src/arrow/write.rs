@@ -310,12 +310,8 @@ pub async fn write_position_deletes_parquet(
     )
     .await?;
     writer.write(&batch).await?;
-    writer.close().await?;
-    let size = object_store
-        .head(&path.as_str().into())
-        .await
-        .map_err(|err| ArrowError::from_external_error(err.into()))?
-        .size;
+    writer.finish().await?;
+    let size = writer.bytes_written();
 
     let count = deletes.len() as i64;
     let counts = |n: i64| {

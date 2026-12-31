@@ -316,6 +316,10 @@ async fn applies_v2_position_deletes() {
     .unwrap();
     assert_eq!(written.content(), &Content::PositionDeletes);
     assert_eq!(*written.record_count(), 3);
+    assert_eq!(
+        *written.file_size_in_bytes(),
+        std::fs::metadata(written.file_path()).unwrap().len() as i64
+    );
     table
         .new_transaction(None)
         .append_delete(vec![written])
