@@ -395,7 +395,7 @@ mod tests {
     use super::*;
 
     const PATH_COL: &str = "__data_file_path";
-    const ROW_NUMBER_COL: &str = "__iceberg_file_row_position";
+    const ROW_NUMBER_COL: &str = "_pos";
 
     fn dv_with(positions: &[u64]) -> DeletionVector {
         let mut tm = RoaringTreemap::new();

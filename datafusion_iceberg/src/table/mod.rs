@@ -121,13 +121,11 @@ pub const DATA_FILE_PATH_COLUMN: &str = "__data_file_path";
 /// Name of the column that holds the manifest path of the data file, added by
 /// `enable_manifest_file_path_column`.
 pub const MANIFEST_FILE_PATH_COLUMN: &str = "__manifest_file_path";
-/// Name of the column that holds the absolute position of the row in its data file, added by
-/// `enable_row_position_column`.
-pub const ROW_POSITION_COLUMN: &str = "__row_position";
-/// Internal Parquet row-number virtual column, used by [`dv_exec::IcebergDvExec`]
-/// to look up each row's absolute file position in a deletion vector. Always
-/// stripped from user-visible output.
-static ROW_NUMBER_COLUMN: &str = "__iceberg_file_row_position";
+/// Name of the column that holds the position of the row in its data file, added by
+/// `enable_row_position_column`. It is the reserved metadata column `_pos` of the spec, and also
+/// the name of the Parquet row-number virtual column that [`dv_exec::IcebergDvExec`] uses to look
+/// up deletes, which is then made unique and stripped from the output.
+pub const ROW_POSITION_COLUMN: &str = "_pos";
 
 fn unique_internal_column_name(
     file_schema: &ArrowSchema,
@@ -253,7 +251,7 @@ pub struct DataFusionTableConfig {
     /// With this option, an additional "__manifest_file_path" column is added to the output of the
     /// TableProvider that contains the path of the manifest-file for the data-file the row originates from.
     enable_manifest_file_path_column: bool,
-    /// With this option, an additional "__row_position" column is added to the output of the
+    /// With this option, an additional "_pos" column is added to the output of the
     /// TableProvider that contains the position of the row in the data file it originates from,
     /// as position delete files address rows. It requires the data file path column, and the table
     /// must not have equality delete files. Rows removed by position deletes are not returned.
@@ -636,11 +634,7 @@ async fn table_scan(
     let row_number_column = unique_internal_column_name(
         file_schema.as_ref(),
         &table_partition_cols,
-        if enable_row_position_column {
-            ROW_POSITION_COLUMN
-        } else {
-            ROW_NUMBER_COLUMN
-        },
+        ROW_POSITION_COLUMN,
     );
 
     // All files have to be grouped according to their partition values. This is done by using a HashMap with the partition values as the key.
@@ -2090,7 +2084,7 @@ mod tests {
 
         use super::{
             dv_exec, field_id_expr_adapter, DATA_FILE_PATH_COLUMN, PARQUET_FIELD_ID_META_KEY,
-            ROW_NUMBER_COLUMN,
+            ROW_POSITION_COLUMN,
         };
 
         // The file's column has the table's name, then an older name with the same field id: the
@@ -2151,7 +2145,7 @@ mod tests {
                         false,
                     ))])
                     .with_virtual_columns(vec![Arc::new(
-                        Field::new(ROW_NUMBER_COLUMN, DataType::Int64, false)
+                        Field::new(ROW_POSITION_COLUMN, DataType::Int64, false)
                             .with_extension_type(RowNumber),
                     )])
                     .build();
@@ -2181,7 +2175,7 @@ mod tests {
             // (a) The raw scan emits the surviving rows with their TRUE row numbers.
             let task_ctx = ctx.task_ctx();
             let raw = collect(build_scan().await, task_ctx.clone()).await.unwrap();
-            let row_number_idx = raw[0].schema().index_of(ROW_NUMBER_COLUMN).unwrap();
+            let row_number_idx = raw[0].schema().index_of(ROW_POSITION_COLUMN).unwrap();
             let v: Vec<i64> = raw
                 .iter()
                 .flat_map(|b| {
@@ -2224,7 +2218,7 @@ mod tests {
                     build_scan().await,
                     Arc::new(dvs),
                     DATA_FILE_PATH_COLUMN,
-                    ROW_NUMBER_COLUMN,
+                    ROW_POSITION_COLUMN,
                     /* strip_path_col */ true,
                     /* strip_row_number_col */ true,
                 )

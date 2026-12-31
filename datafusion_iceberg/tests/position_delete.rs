@@ -142,7 +142,7 @@ async fn applies_v2_position_deletes() {
         })
         .with_struct_field(StructField {
             id: 4,
-            name: "__iceberg_file_row_position".to_string(),
+            name: "_pos".to_string(),
             required: true,
             field_type: Type::Primitive(PrimitiveType::String),
             doc: None,
@@ -272,20 +272,20 @@ async fn applies_v2_position_deletes() {
 
     let batches = run_query(
         "SELECT __iceberg_data_sequence_number, id, __data_file_path,
-                __iceberg_file_row_position
+                _pos
          FROM warehouse.test.orders ORDER BY id",
         &ctx,
     )
     .await;
     assert_batches_eq!(
         [
-            "+--------------------------------+----+------------------+-----------------------------+",
-            "| __iceberg_data_sequence_number | id | __data_file_path | __iceberg_file_row_position |",
-            "+--------------------------------+----+------------------+-----------------------------+",
-            "| seq-one                        | 1  | 101              | row-one                     |",
-            "| seq-three                      | 3  | 103              | row-three                   |",
-            "| seq-four                       | 4  | 104              | row-four                    |",
-            "+--------------------------------+----+------------------+-----------------------------+",
+            "+--------------------------------+----+------------------+-----------+",
+            "| __iceberg_data_sequence_number | id | __data_file_path | _pos      |",
+            "+--------------------------------+----+------------------+-----------+",
+            "| seq-one                        | 1  | 101              | row-one   |",
+            "| seq-three                      | 3  | 103              | row-three |",
+            "| seq-four                       | 4  | 104              | row-four  |",
+            "+--------------------------------+----+------------------+-----------+",
         ],
         &batches
     );
@@ -387,7 +387,7 @@ async fn exposes_row_positions_for_position_deletes() {
         let ctx = SessionContext::new();
         ctx.register_table("t", provider).unwrap();
         run_query(
-            &format!("SELECT id, __row_position FROM t {filter} ORDER BY id"),
+            &format!("SELECT id, _pos FROM t {filter} ORDER BY id"),
             &ctx,
         )
         .await
@@ -395,15 +395,15 @@ async fn exposes_row_positions_for_position_deletes() {
     let all = positions(table.clone(), "").await;
     assert_batches_eq!(
         [
-            "+----+----------------+",
-            "| id | __row_position |",
-            "+----+----------------+",
-            "| 10 | 0              |",
-            "| 11 | 1              |",
-            "| 12 | 2              |",
-            "| 20 | 0              |",
-            "| 21 | 1              |",
-            "+----+----------------+",
+            "+----+------+",
+            "| id | _pos |",
+            "+----+------+",
+            "| 10 | 0    |",
+            "| 11 | 1    |",
+            "| 12 | 2    |",
+            "| 20 | 0    |",
+            "| 21 | 1    |",
+            "+----+------+",
         ],
         &all
     );
@@ -440,13 +440,13 @@ async fn exposes_row_positions_for_position_deletes() {
     let after = positions(table.clone(), "WHERE id >= 12").await;
     assert_batches_eq!(
         [
-            "+----+----------------+",
-            "| id | __row_position |",
-            "+----+----------------+",
-            "| 12 | 2              |",
-            "| 20 | 0              |",
-            "| 21 | 1              |",
-            "+----+----------------+",
+            "+----+------+",
+            "| id | _pos |",
+            "+----+------+",
+            "| 12 | 2    |",
+            "| 20 | 0    |",
+            "| 21 | 1    |",
+            "+----+------+",
         ],
         &after
     );
