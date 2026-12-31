@@ -300,6 +300,38 @@ async fn applies_v2_position_deletes() {
         &batches
     );
 
+    // More deletes from the writer, with a repeated pair and one already deleted position
+    let written = iceberg_rust::arrow::write::write_position_deletes_parquet(
+        &table,
+        data_manifest_entry.data_file().partition().clone(),
+        vec![
+            (data_file_path.clone(), 3),
+            (data_file_path.clone(), 0),
+            (data_file_path.clone(), 3),
+            (data_file_path.clone(), 4),
+        ],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(written.content(), &Content::PositionDeletes);
+    assert_eq!(*written.record_count(), 3);
+    assert_eq!(
+        *written.file_size_in_bytes(),
+        std::fs::metadata(written.file_path()).unwrap().len() as i64
+    );
+    table
+        .new_transaction(None)
+        .append_delete(vec![written])
+        .commit()
+        .await
+        .unwrap();
+    let batches = run_query("SELECT id FROM warehouse.test.orders ORDER BY id", &ctx).await;
+    assert_batches_eq!(
+        ["+----+", "| id |", "+----+", "| 3  |", "+----+",],
+        &batches
+    );
+
     run_query(
         "INSERT INTO warehouse.test.orders VALUES
             (7, 'seven', 107, 'row-seven', 'seq-seven', 'a'),
