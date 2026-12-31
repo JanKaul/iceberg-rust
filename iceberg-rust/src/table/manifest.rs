@@ -630,7 +630,12 @@ impl<'schema, 'metadata> ManifestWriter<'schema, 'metadata> {
     /// * The entry cannot be serialized
     /// * Partition statistics cannot be updated
     /// * The default partition spec is not found
-    pub(crate) fn append(&mut self, manifest_entry: ManifestEntry) -> Result<(), Error> {
+    pub(crate) fn append(&mut self, mut manifest_entry: ManifestEntry) -> Result<(), Error> {
+        // Written out as the reference implementation does, instead of left to be inherited from the
+        // manifest: pyiceberg misreads an entry without it, then takes a position delete for older.
+        if manifest_entry.snapshot_id().is_none() {
+            *manifest_entry.snapshot_id_mut() = Some(self.manifest.added_snapshot_id);
+        }
         let mut added_rows_count = 0;
         let mut existing_rows_count = 0;
         let mut deleted_rows_count = 0;

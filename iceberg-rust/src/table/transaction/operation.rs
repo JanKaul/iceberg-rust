@@ -2918,6 +2918,11 @@ mod tests {
             statuses.get(old_path),
             Some(&(Status::Deleted, Some(overwrite_snapshot_id)))
         );
+        // The appended entry carries its snapshot id in the manifest itself
+        assert_eq!(
+            statuses.get(appended_path),
+            Some(&(Status::Added, Some(append_snapshot_id)))
+        );
 
         let mut live_files = crate::table::datafiles(store, &manifests, None, (None, None))
             .await
