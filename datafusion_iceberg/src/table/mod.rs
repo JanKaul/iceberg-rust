@@ -1,6 +1,6 @@
 /*!
  * Tableprovider to use iceberg table with datafusion.
-*/
+ */
 
 mod dv_exec;
 
@@ -116,12 +116,16 @@ use iceberg_rust::{
     table::ManifestPath,
 };
 
-static DATA_FILE_PATH_COLUMN: &str = "__data_file_path";
-static MANIFEST_FILE_PATH_COLUMN: &str = "__manifest_file_path";
-/// Internal Parquet row-number virtual column, used by [`dv_exec::IcebergDvExec`]
-/// to look up each row's absolute file position in a deletion vector. Always
-/// stripped from user-visible output.
-static ROW_NUMBER_COLUMN: &str = "__iceberg_file_row_position";
+/// Name of the column that holds the data file path, added by `enable_data_file_path_column`.
+pub const DATA_FILE_PATH_COLUMN: &str = "__data_file_path";
+/// Name of the column that holds the manifest path of the data file, added by
+/// `enable_manifest_file_path_column`.
+pub const MANIFEST_FILE_PATH_COLUMN: &str = "__manifest_file_path";
+/// Name of the column that holds the position of the row in its data file, added by
+/// `enable_row_position_column`. It is the reserved metadata column `_pos` of the spec, and also
+/// the name of the Parquet row-number virtual column that [`dv_exec::IcebergDvExec`] uses to look
+/// up deletes, which is then made unique and stripped from the output.
+pub const ROW_POSITION_COLUMN: &str = "_pos";
 
 fn unique_internal_column_name(
     file_schema: &ArrowSchema,
@@ -247,6 +251,12 @@ pub struct DataFusionTableConfig {
     /// With this option, an additional "__manifest_file_path" column is added to the output of the
     /// TableProvider that contains the path of the manifest-file for the data-file the row originates from.
     enable_manifest_file_path_column: bool,
+    /// With this option, an additional "_pos" column is added to the output of the
+    /// TableProvider that contains the position of the row in the data file it originates from,
+    /// as position delete files address rows. It requires the data file path column, and the table
+    /// must not have equality delete files. Rows removed by position deletes are not returned.
+    #[builder(default)]
+    enable_row_position_column: bool,
 }
 
 impl DataFusionTable {
@@ -285,6 +295,13 @@ impl DataFusionTable {
                     .unwrap_or_default()
                 {
                     builder.push(Field::new(MANIFEST_FILE_PATH_COLUMN, DataType::Utf8, true));
+                }
+                if config
+                    .as_ref()
+                    .map(|x| x.enable_row_position_column)
+                    .unwrap_or_default()
+                {
+                    builder.push(Field::new(ROW_POSITION_COLUMN, DataType::Int64, true));
                 }
                 Arc::new(builder.finish())
             }
@@ -530,6 +547,13 @@ async fn table_scan(
         .map(|x| x.enable_manifest_file_path_column)
         .unwrap_or_default();
 
+    let enable_row_position_column = config
+        .map(|x| x.enable_row_position_column)
+        .unwrap_or_default();
+    if enable_row_position_column && !enable_data_file_path_column {
+        return plan_err!("the row position column requires the data file path column");
+    }
+
     let partition_fields = &snapshot_range
         .1
         .and_then(|snapshot_id| table.metadata().partition_fields(snapshot_id).ok())
@@ -610,7 +634,7 @@ async fn table_scan(
     let row_number_column = unique_internal_column_name(
         file_schema.as_ref(),
         &table_partition_cols,
-        ROW_NUMBER_COLUMN,
+        ROW_POSITION_COLUMN,
     );
 
     // All files have to be grouped according to their partition values. This is done by using a HashMap with the partition values as the key.
@@ -841,6 +865,13 @@ async fn table_scan(
         }
     }
 
+    // Equality deletes are applied through joins that reorder the rows, which loses their positions
+    if enable_row_position_column && !delete_file_groups.is_empty() {
+        return plan_err!(
+            "the row position column is not supported on a table with equality deletes"
+        );
+    }
+
     // Eagerly load each DV blob via a ranged object-store read. The index
     // is keyed by the normalized `referenced_data_file` path so it lines up
     // with the normalized `data_file.file_path()` we look up downstream.
@@ -893,7 +924,7 @@ async fn table_scan(
     // position via a Parquet row-number virtual column so `IcebergDvExec` can
     // probe the bitmap by true position. Virtual columns follow the partition
     // columns in the scan output, so its index is the current end of the schema.
-    let row_number_col_idx = if dvs_present {
+    let row_number_col_idx = if dvs_present || enable_row_position_column {
         let idx = file_schema.fields().len() + table_partition_cols.len();
         table_schema_builder = table_schema_builder.with_virtual_columns(vec![Arc::new(
             Field::new(row_number_column.clone(), DataType::Int64, false)
@@ -1243,18 +1274,26 @@ async fn table_scan(
     // right bitmap by true position. Both are stripped from the output again
     // — the row-number column always, the path column only when the user did
     // not opt in via DataFusionTableConfig.
+    // The row-number column is in the user projection only when they opted in to the row position
+    // column and selected it, and it is then kept in the output.
+    let row_number_selected = row_number_col_idx
+        .is_some_and(|idx| enable_row_position_column && projection.contains(&idx));
     let internal_projection = if dvs_present {
         let mut p = projection.clone();
         if !p.contains(&data_file_path_col_idx) {
             p.push(data_file_path_col_idx);
         }
-        // The row-number column is always internal — never in the user projection.
-        p.push(row_number_col_idx.expect("row_number_col_idx is set when dvs_present"));
+        if !row_number_selected {
+            p.push(row_number_col_idx.expect("row_number_col_idx is set when dvs_present"));
+        }
         p
     } else {
         projection.clone()
     };
-    let strip_path_col = dvs_present && !enable_data_file_path_column;
+    // Kept only when the user opted in and selected it
+    let strip_path_col = dvs_present
+        && !(enable_data_file_path_column && projection.contains(&data_file_path_col_idx));
+    let strip_row_number_col = !row_number_selected;
 
     if !unattested_groups.is_empty() {
         let file_scan_config =
@@ -1280,6 +1319,7 @@ async fn table_scan(
                 &data_file_path_column,
                 &row_number_column,
                 strip_path_col,
+                strip_row_number_col,
             )?)
         } else {
             other_plan
@@ -1314,6 +1354,7 @@ async fn table_scan(
                 &data_file_path_column,
                 &row_number_column,
                 strip_path_col,
+                strip_row_number_col,
             )?)
         } else {
             sorted_plan
@@ -2043,7 +2084,7 @@ mod tests {
 
         use super::{
             dv_exec, field_id_expr_adapter, DATA_FILE_PATH_COLUMN, PARQUET_FIELD_ID_META_KEY,
-            ROW_NUMBER_COLUMN,
+            ROW_POSITION_COLUMN,
         };
 
         // The file's column has the table's name, then an older name with the same field id: the
@@ -2104,7 +2145,7 @@ mod tests {
                         false,
                     ))])
                     .with_virtual_columns(vec![Arc::new(
-                        Field::new(ROW_NUMBER_COLUMN, DataType::Int64, false)
+                        Field::new(ROW_POSITION_COLUMN, DataType::Int64, false)
                             .with_extension_type(RowNumber),
                     )])
                     .build();
@@ -2134,7 +2175,7 @@ mod tests {
             // (a) The raw scan emits the surviving rows with their TRUE row numbers.
             let task_ctx = ctx.task_ctx();
             let raw = collect(build_scan().await, task_ctx.clone()).await.unwrap();
-            let row_number_idx = raw[0].schema().index_of(ROW_NUMBER_COLUMN).unwrap();
+            let row_number_idx = raw[0].schema().index_of(ROW_POSITION_COLUMN).unwrap();
             let v: Vec<i64> = raw
                 .iter()
                 .flat_map(|b| {
@@ -2177,8 +2218,9 @@ mod tests {
                     build_scan().await,
                     Arc::new(dvs),
                     DATA_FILE_PATH_COLUMN,
-                    ROW_NUMBER_COLUMN,
+                    ROW_POSITION_COLUMN,
                     /* strip_path_col */ true,
+                    /* strip_row_number_col */ true,
                 )
                 .unwrap(),
             );
